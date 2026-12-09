@@ -7,6 +7,12 @@ import {
   Tooltip,
 } from "react-leaflet";
 import { alertsWebSocketUrl, withApiKeyHeaders } from "./apiAuth";
+import {
+  resolveDroneSnapshot,
+  type ActiveMissionTelemetry,
+  type OverviewObservation,
+} from "./overviewHelpers";
+import { TimeSeriesChart } from "./TimeSeriesChart";
 
 type Alert = {
   id: string;
@@ -59,16 +65,7 @@ const forecastSource: Record<AreaForecast["source"], string> = {
   awaiting_readings: "Awaiting sensor readings",
 };
 
-type Observation = {
-  id: string;
-  region_id: string;
-  zone_id: string;
-  patrol_id: string;
-  sensor: string;
-  timestamp: string;
-  position: { lat: number; lon: number; alt_m: number };
-  readings: Record<string, number>;
-};
+type Observation = OverviewObservation;
 
 type Anomaly = {
   region_id: string;
@@ -78,6 +75,42 @@ type Anomaly = {
   score: number;
   timestamp: string;
   note: string;
+};
+
+type ImageAnomaly = {
+  observation_id: string;
+  region_id: string;
+  zone_id: string;
+  patrol_id: string;
+  timestamp: string;
+  hazard_type: string;
+  model_version: string;
+  result: {
+    method: string;
+    is_anomaly: boolean;
+    anomaly_score: number;
+  };
+};
+
+type ExperimentRunSummary = {
+  id: string;
+  status: string;
+  simulator: string;
+  scenario: { region_id: string };
+  plan: { drone_id: string };
+};
+
+type ExperimentLivePayload = {
+  connected: boolean;
+  telemetry: {
+    data: {
+      position: { lat: number; lon: number; alt_m: number };
+      battery_pct: number;
+      zone: string;
+      capture_at: string;
+      altitude_above_home_m?: number;
+    };
+  } | null;
 };
 
 const API = "/api";
@@ -247,6 +280,9 @@ export default function Overview() {
   const [areaForecasts, setAreaForecasts] = useState<AreaForecast[]>([]);
   const [hazardFilter, setHazardFilter] = useState<ForecastHazard>("all");
   const [anomalies, setAnomalies] = useState<Anomaly[]>([]);
+  const [imageAnomalies, setImageAnomalies] = useState<ImageAnomaly[]>([]);
+  const [anomalyView, setAnomalyView] = useState<"sensor" | "image">("sensor");
+  const [missionTelemetry, setMissionTelemetry] = useState<ActiveMissionTelemetry | null>(null);
   const [alertsError, setAlertsError] = useState(false);
   const [riskError, setRiskError] = useState(false);
   const [anomaliesError, setAnomaliesError] = useState(false);
@@ -289,22 +325,83 @@ export default function Overview() {
     () => Object.values(observationsByZone).flat(),
     [observationsByZone],
   );
+  const droneSnapshot = useMemo(
+    () => resolveDroneSnapshot(missionTelemetry, allObservations),
+    [missionTelemetry, allObservations],
+  );
 
   const refresh = useCallback(async () => {
     const request = ++refreshId.current;
     setRefreshing(true);
     const errors: string[] = [];
 
-    const [healthResult, alertResult, riskResult, anomalyResult, directoryResult] = await Promise.allSettled([
+    const [
+      healthResult,
+      alertResult,
+      riskResult,
+      anomalyResult,
+      directoryResult,
+      imageAnomalyResult,
+      runsResult,
+    ] = await Promise.allSettled([
       getJson<{ status: string }>(`${API}/health`),
       getJson<Alert[]>(`${API}/regions/${encodeURIComponent(regionId)}/alerts`),
       getJson<AreaForecast[]>(`${API}/regions/${encodeURIComponent(regionId)}/forecast-coverage`),
       getJson<Anomaly[]>(`${API}/regions/${encodeURIComponent(regionId)}/anomalies`),
       getJson<MonitoringRegion[]>(`${API}/monitoring-areas`),
+      getJson<ImageAnomaly[]>(
+        `${API}/regions/${encodeURIComponent(regionId)}/image-anomalies?anomalies_only=true&limit=12`,
+      ),
+      getJson<ExperimentRunSummary[]>(`${API}/experiments/runs`),
     ]);
     if (request !== refreshId.current) return;
     if (directoryResult.status === "fulfilled") setRegions(directoryResult.value);
     else errors.push("The monitoring area directory could not be loaded.");
+
+    if (imageAnomalyResult.status === "fulfilled") {
+      setImageAnomalies(imageAnomalyResult.value);
+    } else {
+      setImageAnomalies([]);
+    }
+
+    if (runsResult.status === "fulfilled") {
+      const activeRuns = runsResult.value.filter((run) =>
+        ["running", "queued", "paused"].includes(run.status),
+      );
+      const preferredRun =
+        activeRuns.find((run) => run.scenario.region_id === regionId) ?? activeRuns[0];
+      if (preferredRun) {
+        try {
+          const live = await getJson<ExperimentLivePayload>(
+            `${API}/experiments/runs/${encodeURIComponent(preferredRun.id)}/telemetry`,
+          );
+          if (request !== refreshId.current) return;
+          if (live.telemetry?.data) {
+            const data = live.telemetry.data;
+            setMissionTelemetry({
+              runId: preferredRun.id,
+              droneId: preferredRun.plan.drone_id,
+              status: preferredRun.status,
+              simulator: preferredRun.simulator,
+              connected: live.connected,
+              zone: data.zone,
+              batteryPct: data.battery_pct,
+              position: data.position,
+              timestamp: data.capture_at,
+              altitudeAboveHomeM: data.altitude_above_home_m,
+            });
+          } else {
+            setMissionTelemetry(null);
+          }
+        } catch {
+          if (request === refreshId.current) setMissionTelemetry(null);
+        }
+      } else {
+        setMissionTelemetry(null);
+      }
+    } else {
+      setMissionTelemetry(null);
+    }
 
     if (healthResult.status === "rejected") {
       errors.push(
@@ -455,7 +552,9 @@ export default function Overview() {
       }];
     });
   }, [observationsByZone, visibleForecasts]);
-  const mapCenter = (mapPoints.find((point) => point.zoneId === activeZone) ?? mapPoints[0])?.position;
+  const mapCenter =
+    (mapPoints.find((point) => point.zoneId === activeZone) ?? mapPoints[0])?.position ??
+    droneSnapshot?.position;
   const selectedTrack = [...activeObservations]
     .sort(
       (a, b) =>
@@ -471,6 +570,8 @@ export default function Overview() {
       setAlerts([]);
       setAreaForecasts([]);
       setAnomalies([]);
+      setImageAnomalies([]);
+      setMissionTelemetry(null);
       setObservationsByZone({});
     }
   };
@@ -549,9 +650,25 @@ export default function Overview() {
         </article>
         <article className="metric-card drone-card">
           <div className="metric-heading"><span className="metric-icon drone-icon">✦</span><span>Drone fleet</span></div>
-          <div className="metric-value unavailable">Unavailable</div>
-          <div className="metric-foot">Open Missions for managed simulator telemetry</div>
-          <div className="metric-accent muted" />
+          {droneSnapshot ? (
+            <>
+              <div className="metric-value">
+                {droneSnapshot.source === "mission" && droneSnapshot.batteryPct !== null
+                  ? `${droneSnapshot.batteryPct.toFixed(0)}%`
+                  : "Active"}
+              </div>
+              <div className="metric-foot" title={droneSnapshot.detail}>
+                {droneSnapshot.label} · {droneSnapshot.zone}
+              </div>
+              <div className="metric-accent drone" />
+            </>
+          ) : (
+            <>
+              <div className="metric-value unavailable">Standby</div>
+              <div className="metric-foot">Open Missions or start telemetry feed</div>
+              <div className="metric-accent muted" />
+            </>
+          )}
         </article>
       </section>
 
@@ -566,6 +683,7 @@ export default function Overview() {
               <span><i className="legend-dot green" /> Low</span>
               <span><i className="legend-dot amber" /> Elevated</span>
               <span><i className="legend-dot red" /> High</span>
+              <span><i className="legend-dot drone" /> Drone</span>
             </div>
           </div>
           {mapCenter ? (
@@ -606,6 +724,37 @@ export default function Overview() {
                   </Tooltip>
                 </CircleMarker>
               ))}
+              {droneSnapshot && (
+                <>
+                  <CircleMarker
+                    center={[droneSnapshot.position.lat, droneSnapshot.position.lon]}
+                    radius={12}
+                    interactive={false}
+                    pathOptions={{
+                      color: "#a78bfa",
+                      fillColor: "#a78bfa",
+                      fillOpacity: 0.16,
+                      weight: 1.5,
+                    }}
+                  />
+                  <CircleMarker
+                    center={[droneSnapshot.position.lat, droneSnapshot.position.lon]}
+                    radius={5.5}
+                    pathOptions={{
+                      color: "#f5f3ff",
+                      fillColor: "#8b5cf6",
+                      fillOpacity: 1,
+                      weight: 2,
+                    }}
+                  >
+                    <Tooltip direction="top">
+                      <strong>{droneSnapshot.label}</strong><br />
+                      {droneSnapshot.detail}<br />
+                      {droneSnapshot.zone} · {formatTime(droneSnapshot.timestamp)}
+                    </Tooltip>
+                  </CircleMarker>
+                </>
+              )}
             </MapContainer>
           ) : (
             <div className="map-empty">
@@ -768,6 +917,7 @@ export default function Overview() {
             {activeLabel || "No zone selected"}
             <span>{activeObservations.length ? `${activeObservations.length} observations` : ""}</span>
           </div>
+          <TimeSeriesChart observations={activeObservations} />
           {activeObservations.length ? (
             <div className="history-list">
               {[...activeObservations]
@@ -802,27 +952,68 @@ export default function Overview() {
             <p className="eyebrow">CHANGE DETECTION</p>
             <h2>Recent zone anomalies</h2>
           </div>
-          <span className="count-pill">{anomalies.length} events</span>
+          <div className="anomaly-header-actions">
+            <div className="hazard-filter anomaly-tabs" role="group" aria-label="Anomaly source">
+              <button
+                type="button"
+                aria-pressed={anomalyView === "sensor"}
+                onClick={() => setAnomalyView("sensor")}
+              >
+                Sensor trends ({anomalies.length})
+              </button>
+              <button
+                type="button"
+                aria-pressed={anomalyView === "image"}
+                onClick={() => setAnomalyView("image")}
+              >
+                Image perception ({imageAnomalies.length})
+              </button>
+            </div>
+            <span className="count-pill">
+              {anomalyView === "sensor" ? anomalies.length : imageAnomalies.length} events
+            </span>
+          </div>
         </div>
-        {anomalies.length ? (
-          <div className="anomaly-list">
-            {[...anomalies]
-              .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
-              .slice(0, 8)
-              .map((anomaly, index) => (
-                <div className="anomaly-row" key={`${anomaly.zone_id}-${anomaly.metric}-${anomaly.method}-${anomaly.timestamp}-${index}`}>
-                  <span className="anomaly-mark" />
-                  <div>
-                    <strong>{anomaly.metric.replaceAll("_", " ")}</strong>
-                    <small>{anomaly.zone_id} · {anomaly.method} · score {anomaly.score.toFixed(2)}</small>
+        {anomalyView === "sensor" ? (
+          anomalies.length ? (
+            <div className="anomaly-list">
+              {[...anomalies]
+                .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+                .slice(0, 8)
+                .map((anomaly, index) => (
+                  <div className="anomaly-row" key={`${anomaly.zone_id}-${anomaly.metric}-${anomaly.method}-${anomaly.timestamp}-${index}`}>
+                    <span className="anomaly-mark" />
+                    <div>
+                      <strong>{anomaly.metric.replaceAll("_", " ")}</strong>
+                      <small>{anomaly.zone_id} · {anomaly.method} · score {anomaly.score.toFixed(2)}</small>
+                    </div>
+                    <time>{formatTime(anomaly.timestamp)}</time>
                   </div>
-                  <time>{formatTime(anomaly.timestamp)}</time>
+                ))}
+            </div>
+          ) : (
+            <div className="panel-empty">
+              {anomaliesError ? "Anomaly data could not be loaded." : "No unusual changes reported in the available history."}
+            </div>
+          )
+        ) : imageAnomalies.length ? (
+          <div className="anomaly-list">
+            {imageAnomalies.slice(0, 8).map((item, index) => (
+              <div className="anomaly-row" key={`${item.observation_id}-${item.hazard_type}-${index}`}>
+                <span className="anomaly-mark image" />
+                <div>
+                  <strong>{item.hazard_type.replaceAll("_", " ")}</strong>
+                  <small>
+                    {item.zone_id} · {item.result.method} · score {item.result.anomaly_score.toFixed(3)} · {item.model_version}
+                  </small>
                 </div>
-              ))}
+                <time>{formatTime(item.timestamp)}</time>
+              </div>
+            ))}
           </div>
         ) : (
           <div className="panel-empty">
-            {anomaliesError ? "Anomaly data could not be loaded." : "No unusual changes reported in the available history."}
+            No D3 image perception anomalies reported for this region.
           </div>
         )}
       </section>
