@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
+import { getApiKey, withApiKeyHeaders } from "../apiAuth";
 import {
   API, defaultPlan, downloadJson, flightAltitude, id, issue, label, simulatorName, terminal, useResource, utc, write, type Benchmark, type BenchmarkDetail,
   type Command, type Incident, type Plan, type ReplayData, type Run, type Scenario, type TimelineEvent,
@@ -17,8 +18,49 @@ const observationUnits: Record<string, string> = {
 };
 
 function Frame({ uri, alt }: { uri: string; alt: string }) {
-  if (!/^\/media\/[A-Za-z0-9_-]+\.(jpg|jpeg|png|webp)$/.test(uri)) return <span>Frame is outside local media storage.</span>;
-  return <img className="evidence-frame" src={`/api${uri}`} alt={alt} loading="lazy" />;
+  const valid = /^\/media\/[A-Za-z0-9_-]+\.(jpg|jpeg|png|webp)$/.test(uri);
+  const apiKey = getApiKey();
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (!valid || !apiKey) {
+      setObjectUrl(null);
+      setFailed(false);
+      return;
+    }
+    let active = true;
+    let currentUrl: string | null = null;
+    const controller = new AbortController();
+    fetch(`/api${uri}`, {
+      headers: withApiKeyHeaders(undefined, apiKey),
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!res.ok) throw new Error(`Frame request failed (${res.status})`);
+        return res.blob();
+      })
+      .then((blob) => {
+        if (!active) return;
+        currentUrl = URL.createObjectURL(blob);
+        setObjectUrl(currentUrl);
+        setFailed(false);
+      })
+      .catch(() => {
+        if (active && !controller.signal.aborted) setFailed(true);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+      if (currentUrl) URL.revokeObjectURL(currentUrl);
+    };
+  }, [uri, valid, apiKey]);
+
+  if (!valid) return <span>Frame is outside local media storage.</span>;
+  if (!apiKey) return <img className="evidence-frame" src={`/api${uri}`} alt={alt} loading="lazy" />;
+  if (failed) return <span className="muted">Unable to load protected evidence frame.</span>;
+  if (!objectUrl) return <span className="muted">Loading frame…</span>;
+  return <img className="evidence-frame" src={objectUrl} alt={alt} />;
 }
 
 export function Incidents({ runs, runId, setRunId }: { runs: Run[]; runId: string; setRunId: (value: string) => void }) {
