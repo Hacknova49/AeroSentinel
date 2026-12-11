@@ -52,7 +52,7 @@ To exercise the same API against a running world and verify both image streams, 
 The check saves a new scenario, executes a short flight and records its own run.
 To check the connection before flying, open [mission capabilities](http://127.0.0.1:5173/api/experiments/capabilities)
 and look for `unreal.state` set to `ready`. If you want autonomous Play in Editor readings in
-**Overview**, run the [sensor watcher](../README.md#4-connect-the-api-sensor-watcher-and-dashboard)
+**Overview**, run the [sensor watcher](../README.md#forward-unreal-sensor-records)
 against the same `DarjeelingLab` directory. Dashboard-controlled missions populate **Missions**
 and **Replay** through their native recorder.
 To run a second independent world and API, set `AEROSENTINEL_UNREAL_BRIDGE_DIR` to the same

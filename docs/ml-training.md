@@ -41,6 +41,9 @@ before training; this does not establish real-world detection performance.
 For live local monitoring, start `make api` and `make ingest-unreal` in separate terminals before
 running the Unreal level. The watcher forwards the exported observations to the API, which persists
 them, runs the scalar detection and baseline-risk pipeline, and broadcasts any resulting alerts.
+The launcher writes live records under `Saved/DarjeelingLab`; `make ingest-unreal` uses that directory
+and `darjeeling-live` by default. This live feed is separate from `Simulation/Datasets`, which is
+used by the training workflows below.
 This telemetry path is one-way. To control the kinematic Unreal simulation, use
 `aerosentinel.autonomy.unreal_bridge.UnrealAgentBridge` with the project
 `Simulation/AgentBridge/` directory. It exchanges sequenced session/step actions and observations;

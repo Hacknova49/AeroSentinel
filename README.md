@@ -149,6 +149,21 @@ Then launch the valley in the editor:
 
 For dashboard-controlled Unreal missions, keep the API and dashboard running, start the Unreal world, and submit an Unreal mission from the dashboard. For the telemetry-only path, run `scripts/ingest_unreal_records.py` against the Unreal sensor export directory.
 
+### Forward Unreal sensor records
+
+The launcher writes live records to `unreal/AeroSentineal 5.8 - 5/Saved/DarjeelingLab`. With the API running, start the watcher from the repository root in another PowerShell terminal:
+
+```powershell
+$dataRoot = $env:UNREAL_DATASET_ROOT
+if (-not $dataRoot) { $dataRoot = 'unreal\AeroSentineal 5.8 - 5\Saved\DarjeelingLab' }
+$regionId = $env:UNREAL_REGION_ID
+if (-not $regionId) { $regionId = 'darjeeling-live' }
+.\.venv\Scripts\python.exe .\scripts\ingest_unreal_records.py `
+  --data $dataRoot --region-id $regionId --watch
+```
+
+If GNU Make is installed, the equivalent target is `make ingest-unreal`. Both methods default to region `darjeeling-live`; set `UNREAL_DATASET_ROOT` or `UNREAL_REGION_ID` in the environment to use a different export directory or region. This watcher only ingests records; it does not control the drone. The separate `Simulation/Datasets` tree is used for model-training exports.
+
 ## Verify changes
 
 ```powershell

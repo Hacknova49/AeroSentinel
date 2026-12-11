@@ -71,6 +71,7 @@ unreal/**/*.sdf
 /unreal/AeroSentineal 5.8 - 5/Simulation/Datasets/
 /unreal/AeroSentineal 5.8 - 5/Simulation/AgentBridge/action.json
 /unreal/AeroSentineal 5.8 - 5/Simulation/AgentBridge/observation.json
+/unreal/AeroSentineal 5.8 - 5/Simulation/AgentBridge/status.json
 
 # Legacy Unity checkout
 unity/**/[Ll]ibrary/
