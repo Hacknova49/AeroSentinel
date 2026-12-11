@@ -71,6 +71,45 @@ def test_evaluate_rejects_empty_episode_count():
         )
 
 
+def test_random_baseline_uses_reproducible_bounded_actions(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+
+    class FakeEnvironment:
+        def __init__(self, _directory, **_kwargs):
+            self.action_space = type("FakeSpace", (), {"shape": (4,)})()
+            self.actions = []
+            self.seeds = []
+            self.closed = False
+            instances.append(self)
+
+        def reset(self, *, seed):
+            self.seeds.append(seed)
+            return object(), {"scenario_seed": seed}
+
+        def step(self, action):
+            self.actions.append(action.copy())
+            return object(), 1.0, True, False, {"is_success": False}
+
+        def close(self):
+            self.closed = True
+
+    instances = []
+    monkeypatch.setattr(train_unreal_rl, "_load_environment", lambda: FakeEnvironment)
+
+    first = train_unreal_rl._evaluate_random(
+        tmp_path, episodes=2, seed=500, bridge_timeout_seconds=5.0,
+    )
+    second = train_unreal_rl._evaluate_random(
+        tmp_path, episodes=2, seed=500, bridge_timeout_seconds=5.0,
+    )
+
+    assert first["scenario_seeds"] == second["scenario_seeds"] == [500, 501]
+    assert first["deterministic"] is False
+    assert np.array_equal(instances[0].actions, instances[1].actions)
+    assert all(np.all((-1.0 <= action) & (action <= 1.0)) for action in instances[0].actions)
+    assert all(environment.closed for environment in instances)
+
+
 def test_training_defaults_use_correct_unreal_project_and_held_out_seed():
     args = train_unreal_rl._parser().parse_args(["train"])
 
@@ -210,7 +249,7 @@ def test_train_runs_native_torch_ppo_and_evaluates_held_out_seeds(monkeypatch, t
     train_unreal_rl._train(args)
 
     metrics = json.loads(output.with_suffix(".metrics.json").read_text(encoding="utf-8"))
-    assert len(instances) == 2
+    assert len(instances) == 3
     assert all(environment.closed for environment in instances)
     assert metrics["training_scenario_seeds"] == [42, 43, 44, 45]
     assert metrics["scenario_seeds"] == [10_000, 10_001]
@@ -218,6 +257,13 @@ def test_train_runs_native_torch_ppo_and_evaluates_held_out_seeds(monkeypatch, t
     assert metrics["training_updates"] == 2
     assert metrics["training_success_rate"] == 1.0
     assert metrics["success_rate"] == 1.0
+    assert metrics["random_baseline"]["scenario_seeds"] == metrics["scenario_seeds"]
+    assert metrics["random_baseline"]["deterministic"] is False
+    assert metrics["trained_vs_random"] == {
+        "mean_return_delta": 0.0,
+        "success_rate_delta": 0.0,
+        "same_scenario_seeds": True,
+    }
     assert metrics["training_config"]["algorithm"] == "PyTorch PPO"
     assert output.with_suffix(".pt").is_file()
     assert not output.with_suffix(".zip").exists()

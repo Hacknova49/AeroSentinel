@@ -357,6 +357,70 @@ def _evaluate(
     }
 
 
+def _evaluate_random(
+    bridge_directory: Path,
+    *,
+    episodes: int,
+    seed: int,
+    bridge_timeout_seconds: float,
+    bridge_poll_interval_seconds: float = 0.02,
+) -> dict[str, Any]:
+    import numpy as np
+
+    if episodes <= 0:
+        raise ValueError("episodes must be positive")
+    Environment = _load_environment()
+    environment = Environment(
+        bridge_directory,
+        bridge_timeout_seconds=bridge_timeout_seconds,
+        bridge_poll_interval_seconds=bridge_poll_interval_seconds,
+    )
+    action_rng = np.random.default_rng(seed)
+    returns: list[float] = []
+    lengths: list[int] = []
+    successes: list[bool] = []
+    evaluation_seeds = _evaluation_scenario_seeds(seed, episodes)
+    try:
+        for scenario_seed in evaluation_seeds:
+            observation, _ = environment.reset(seed=scenario_seed)
+            total_reward = 0.0
+            length = 0
+            while True:
+                action = action_rng.uniform(
+                    -1.0,
+                    1.0,
+                    size=environment.action_space.shape,
+                ).astype(np.float32)
+                observation, reward, terminated, truncated, info = environment.step(action)
+                total_reward += reward
+                length += 1
+                if terminated or truncated:
+                    returns.append(total_reward)
+                    lengths.append(length)
+                    successes.append(bool(info["is_success"]))
+                    break
+    finally:
+        environment.close()
+
+    mean_return = sum(returns) / len(returns)
+    variance = sum((value - mean_return) ** 2 for value in returns) / len(returns)
+    return {
+        "episodes": len(returns),
+        "mean_return": mean_return,
+        "std_return": math.sqrt(variance),
+        "mean_episode_length": sum(lengths) / len(lengths),
+        "successes": sum(successes),
+        "success_rate": sum(successes) / len(successes),
+        "scenario_seeds": evaluation_seeds,
+        "episode_returns": returns,
+        "episode_lengths": lengths,
+        "deterministic": False,
+        "random_policy_seed": seed,
+        "simulation_only": True,
+        "deployable": False,
+    }
+
+
 def _write_metrics(path: Path, metrics: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = path.with_name(path.name + ".tmp")
@@ -596,6 +660,19 @@ def _train(args: argparse.Namespace) -> None:
         bridge_poll_interval_seconds=args.bridge_poll_interval,
     )
     _reject_seed_overlap(training_scenario_seeds, metrics["scenario_seeds"])
+    random_baseline = _evaluate_random(
+        args.bridge_directory,
+        episodes=args.eval_episodes,
+        seed=args.eval_seed,
+        bridge_timeout_seconds=args.bridge_timeout,
+        bridge_poll_interval_seconds=args.bridge_poll_interval,
+    )
+    metrics["random_baseline"] = random_baseline
+    metrics["trained_vs_random"] = {
+        "mean_return_delta": metrics["mean_return"] - random_baseline["mean_return"],
+        "success_rate_delta": metrics["success_rate"] - random_baseline["success_rate"],
+        "same_scenario_seeds": metrics["scenario_seeds"] == random_baseline["scenario_seeds"],
+    }
     metrics["training_scenario_seeds"] = training_scenario_seeds
     metrics["training_monitor_path"] = str(monitor_path)
     metrics["model_path"] = str(model_path)
