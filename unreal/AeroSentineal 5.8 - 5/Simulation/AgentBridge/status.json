@@ -1,10 +1,10 @@
 {
 	"protocol": "aero.mission-bridge/1",
-	"instance": "6275FF754646B85B3DF064BF0A8E8344",
+	"instance": "FD3A0C4A4190F022A51105BFD4CCC532",
 	"level": "L_AeroValley",
-	"utc": "2026-12-04T05:24:10.192Z",
-	"busy": false,
-	"records_dir": "D:/RandomShit/unreal/AeroSentineal 5.8 - 5/Simulation/Datasets",
+	"utc": "2026-12-07T19:42:01.386Z",
+	"busy": true,
+	"records_dir": "D:/RandomShit/unreal/AeroSentineal 5.8 - 5/Saved/DarjeelingLab",
 	"drone_id": "DRN-001",
 	"home":
 	{
@@ -13,7 +13,7 @@
 		"alt_m": 1865.2833864688873
 	},
 	"max_speed_mps": 30,
-	"rendering": true,
+	"rendering": false,
 	"max_range_m": 800,
 	"max_above_home_m": 400,
 	"battery_pct_per_s": 0.072951739618406286,
