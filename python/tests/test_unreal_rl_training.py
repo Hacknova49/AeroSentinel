@@ -71,6 +71,61 @@ def test_evaluate_rejects_empty_episode_count():
         )
 
 
+def test_saved_policy_evaluation_includes_same_seed_random_baseline(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+
+    class FakeEnvironment:
+        def __init__(self, _directory, **_kwargs):
+            self.action_space = type("FakeSpace", (), {"shape": (4,)})()
+
+        def reset(self, *, seed):
+            return [0.0] * 14, {"scenario_seed": seed}
+
+        def step(self, action):
+            return [0.0] * 14, float(action[0]), True, False, {"is_success": False}
+
+        def close(self):
+            pass
+
+    class FakePolicy:
+        def predict(self, _observation, *, deterministic):
+            assert deterministic
+            return np.zeros(4, dtype=np.float32), None
+
+    class FakeTorch:
+        @staticmethod
+        def set_num_threads(_count):
+            pass
+
+    monkeypatch.setattr(train_unreal_rl, "_load_environment", lambda: FakeEnvironment)
+    monkeypatch.setattr(train_unreal_rl, "_load_torch", FakeTorch)
+    monkeypatch.setattr(
+        train_unreal_rl, "_resolve_device", lambda _torch, _requested: type("Device", (), {"type": "cpu"})()
+    )
+    monkeypatch.setattr(train_unreal_rl, "_load_policy", lambda *_args, **_kwargs: FakePolicy())
+    model_path = tmp_path / "policy.pt"
+    args = train_unreal_rl._parser().parse_args([
+        "evaluate",
+        str(model_path),
+        "--bridge-directory",
+        str(tmp_path),
+        "--episodes",
+        "2",
+        "--seed",
+        "10",
+        "--device",
+        "cpu",
+    ])
+
+    train_unreal_rl._evaluate_saved(args)
+
+    metrics = json.loads(model_path.with_suffix(".evaluation.json").read_text(encoding="utf-8"))
+    assert metrics["scenario_seeds"] == metrics["random_baseline"]["scenario_seeds"] == [10, 11]
+    assert metrics["random_baseline"]["deterministic"] is False
+    assert metrics["policy_vs_random"]["same_scenario_seeds"] is True
+    assert "mean_return_delta" in metrics["policy_vs_random"]
+
+
 def test_random_baseline_uses_reproducible_bounded_actions(monkeypatch, tmp_path):
     np = pytest.importorskip("numpy")
 

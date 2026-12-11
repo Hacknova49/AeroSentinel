@@ -451,6 +451,32 @@ def _reject_seed_overlap(training_seeds: list[int], evaluation_seeds: list[int])
         )
 
 
+def _compare_with_random(
+    metrics: dict[str, Any],
+    bridge_directory: Path,
+    *,
+    episodes: int,
+    seed: int,
+    bridge_timeout_seconds: float,
+    bridge_poll_interval_seconds: float,
+) -> dict[str, Any]:
+    random_baseline = _evaluate_random(
+        bridge_directory,
+        episodes=episodes,
+        seed=seed,
+        bridge_timeout_seconds=bridge_timeout_seconds,
+        bridge_poll_interval_seconds=bridge_poll_interval_seconds,
+    )
+    comparison = {
+        "mean_return_delta": metrics["mean_return"] - random_baseline["mean_return"],
+        "success_rate_delta": metrics["success_rate"] - random_baseline["success_rate"],
+        "same_scenario_seeds": metrics["scenario_seeds"] == random_baseline["scenario_seeds"],
+    }
+    metrics["random_baseline"] = random_baseline
+    metrics["policy_vs_random"] = comparison
+    return comparison
+
+
 def _train(args: argparse.Namespace) -> None:
     import numpy as np
 
@@ -660,19 +686,15 @@ def _train(args: argparse.Namespace) -> None:
         bridge_poll_interval_seconds=args.bridge_poll_interval,
     )
     _reject_seed_overlap(training_scenario_seeds, metrics["scenario_seeds"])
-    random_baseline = _evaluate_random(
+    trained_vs_random = _compare_with_random(
+        metrics,
         args.bridge_directory,
         episodes=args.eval_episodes,
         seed=args.eval_seed,
         bridge_timeout_seconds=args.bridge_timeout,
         bridge_poll_interval_seconds=args.bridge_poll_interval,
     )
-    metrics["random_baseline"] = random_baseline
-    metrics["trained_vs_random"] = {
-        "mean_return_delta": metrics["mean_return"] - random_baseline["mean_return"],
-        "success_rate_delta": metrics["success_rate"] - random_baseline["success_rate"],
-        "same_scenario_seeds": metrics["scenario_seeds"] == random_baseline["scenario_seeds"],
-    }
+    metrics["trained_vs_random"] = trained_vs_random
     metrics["training_scenario_seeds"] = training_scenario_seeds
     metrics["training_monitor_path"] = str(monitor_path)
     metrics["model_path"] = str(model_path)
@@ -721,6 +743,14 @@ def _evaluate_saved(args: argparse.Namespace) -> None:
     model = _load_policy(torch, args.model, device=device)
     metrics = _evaluate(
         model,
+        args.bridge_directory,
+        episodes=args.episodes,
+        seed=args.seed,
+        bridge_timeout_seconds=args.bridge_timeout,
+        bridge_poll_interval_seconds=args.bridge_poll_interval,
+    )
+    _compare_with_random(
+        metrics,
         args.bridge_directory,
         episodes=args.episodes,
         seed=args.seed,

@@ -76,18 +76,19 @@ flowchart TD
     Dock --> Start
 ```
 
-## What is implemented
+## Implemented software scope
 
 | Area | Current scope |
 |---|---|
-| Contracts and storage | Versioned Pydantic schemas; SQLite local storage; PostgreSQL/PostGIS/Timescale and MinIO integration paths |
-| Simulation | Seeded Python flood/fire scenarios; Unreal valley world, time-evolving hazard scenarios, ground-truth exports, and virtual sensors |
-| Autonomy | Mock and kinematic Unreal adapters, simulated dock/battery, route planning, mission scheduling, and investigation flow |
-| Intelligence | Scalar and optional image detection, measurements, statistical anomaly analysis, baseline risk scoring, optional model pipelines, and alert deduplication |
-| Dashboard | React operations overview, maps, scenarios, missions, incidents, replay, and experiment reports |
-| Integration | FastAPI services, Unreal record ingestion, local mission bridge, Python tests, dashboard build, and CI checks |
+| Contracts and storage | Versioned Pydantic contracts, SQLite local storage, and PostgreSQL/PostGIS/Timescale and MinIO integration paths |
+| Ingestion and API | Validated REST ingestion, Unreal record watcher, SQLite dead-letter quarantine/retry, optional API-key protection, and WebSocket alerts |
+| Simulation and autonomy | Seeded Python flood/fire simulation; Unreal valley and virtual sensors; battery-aware patrol/investigation scheduling; multi-region coordination; optional wind/no-fly/risk planning |
+| Perception and intelligence | Scalar and optional image detection, calibrated flood/fire segmentation, anomaly/trend analysis, baseline risk scoring, alert escalation, and JSONL/webhook notifications |
+| Dashboard | React operator interface for maps, scenarios, missions, incidents, replay, experiments, and live alerts |
+| Unreal PPO | PyTorch PPO trainer with checkpoint save/load, held-out evaluation, and a same-seed random-action baseline |
+| Validation | Python tests, dashboard build/tests, and CI checks; automated Unreal build and interactive runtime checks are not configured |
 
-These are simulation capabilities, not evidence of field accuracy. Unreal terrain and hazard models are training scenarios, and synthetic model metrics do not establish performance on real imagery or sensor data.
+This table describes implemented code, not end-to-end runtime sign-off. Unreal terrain and hazard models are simulations, and synthetic model metrics do not establish performance on real imagery or sensor data.
 
 ## Run locally on Windows
 
@@ -175,6 +176,26 @@ node --experimental-strip-types --test dashboard/tests/*.test.mjs
 
 The automated CI checks Python and dashboard code. Unreal Engine builds and interactive simulation runs are not currently part of that CI workflow.
 
+## What remains before Unreal RL training
+
+**The PPO trainer is written; a long training run is not the next step yet.** The Unreal bridge and training loop need a controlled runtime check first. The latest Unreal attempts in this environment did not complete: an Editor DLL lock prevented linking, the standalone target reported `bIsSpatiallyLoaded` compile errors in `AeroDockingStation.cpp` and `AeroDronePawn.cpp`, and a rendered launch ran out of virtual memory.
+
+Work through these gates in order:
+
+1. **Get a clean Unreal 5.8 build and launch.** Resolve the compile errors, close any Editor process holding the module DLL, and open `L_AeroValley` in PIE. Use a rendered run when checking camera output; a headless or `-nullrhi` run cannot validate image capture.
+2. **Verify the complete RL transition.** Confirm reset, action submission, simulation advancement, reward calculation, and the next observation all refer to the same session and step. Check that the drone moves and that observations contain the expected 14 policy values.
+3. **Verify fresh sensor data end to end.** Confirm RGB and thermal files are created and their references resolve; ingest fresh Unreal records and check the API, WebSocket proxy, and dashboard. Seismic contract and API support are implemented; confirm fresh Unreal Seismic records appear in the live data path as well.
+4. **Run only a short PPO smoke test.** With PIE and the bridge working, train to an isolated `runs/` output directory, reload the `.pt` checkpoint, then compare its held-out evaluation with the same-seed random baseline. Review the metrics before increasing the timestep or episode counts.
+5. **Validate deployment integrations separately.** PostgreSQL/PostGIS and MinIO service-level checks remain outstanding. They are not prerequisites for a local SQLite-based Unreal PPO smoke test.
+
+Install the optional RL dependencies from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e .\packages\schemas -e ".\python[rl]"
+```
+
+After gates 1–3 pass, the documented short-run command and full evaluation procedure are in [docs/ml-training.md](docs/ml-training.md). Training has **not** been run from this repository state. Physical hardware, real-flight validation, and ROS 2/PX4 integration are outside this simulation-only milestone.
+
 ## Repository map
 
 | Path | Purpose |
@@ -195,7 +216,8 @@ The automated CI checks Python and dashboard code. Unreal Engine builds and inte
 - The project has no validated real-drone or hardware integration. ROS 2/PX4 and field deployment remain future work.
 - Risk and detection models require evaluation on representative, labeled data. Synthetic-only model results are not deployable performance claims.
 - The local workflow uses SQLite. PostgreSQL/PostGIS/Timescale and MinIO paths need deployment validation.
-- The Unreal project is not built or run by automated CI.
+- The latest Unreal build/render checks did not complete; resolve the listed build/runtime blockers before starting PPO training.
+- A trained Unreal policy, checkpoint reload against a live Unreal session, and rendered RGB/thermal capture have not been validated.
 - The dashboard requires the API for live data, and sensor observations must be supplied by a simulator or ingestion feed.
 
 ## Ownership
