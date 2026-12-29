@@ -128,6 +128,9 @@ public:
 	/** StopScenario followed by StartScenario: the episode boundary. */
 	UFUNCTION(BlueprintCallable, Category = "Aero|Disaster")
 	void ResetScenario(int32 Seed);
+
+	/** Files the next scenario under a run of its own, so a dataset can keep whole scenarios in one split. */
+	void BeginNewRun();
 	/**
 	 * Normalised ground shaking at a world point, 0..1, summed over every live earthquake instance.
 	 *

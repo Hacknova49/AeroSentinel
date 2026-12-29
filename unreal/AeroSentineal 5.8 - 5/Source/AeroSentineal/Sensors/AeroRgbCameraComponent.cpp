@@ -19,10 +19,15 @@
 #include "Sensors/AeroRecordWriter.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
-#include "CollisionQueryParams.h"
 #include "Engine/World.h"
+#include "Algo/BinarySearch.h"
 #include "Core/AeroDatasetManifest.h"
+#include "Disaster/AeroDisasterActor.h"
 #include "Disaster/AeroDisasterSubsystem.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "EngineUtils.h"
+#include "StaticMeshResources.h"
 
 namespace
 {
@@ -86,6 +91,48 @@ namespace
 					FCoreDelegates::OnEndFrameRT.Remove(*Handle);
 				});
 			});
+	}
+
+	/** World points spread evenly over the surface of everything a hazard draws. */
+	void SampleHazardSurface(const AAeroDisasterActor& Hazard, int32 PointsPerMesh, TArray<FVector>& OutPoints)
+	{
+		TInlineComponentArray<UStaticMeshComponent*> Meshes(&Hazard);
+		for (const UStaticMeshComponent* Component : Meshes)
+		{
+			const UStaticMesh* Mesh = Component->IsVisible() ? Component->GetStaticMesh() : nullptr;
+			const FStaticMeshRenderData* RenderData = Mesh ? Mesh->GetRenderData() : nullptr;
+			if (!RenderData || RenderData->LODResources.IsEmpty()) continue;
+			const FStaticMeshLODResources& Lod = RenderData->LODResources[0];
+			const FPositionVertexBuffer& Vertices = Lod.VertexBuffers.PositionVertexBuffer;
+			const FIndexArrayView Indices = Lod.IndexBuffer.GetArrayView();
+			if (!Vertices.GetVertexData() || Indices.Num() < 3) continue;
+
+			const FTransform& Transform = Component->GetComponentTransform();
+			const auto Corner = [&](int32 Index)
+			{
+				return Transform.TransformPosition(FVector(Vertices.VertexPosition(Indices[Index])));
+			};
+			TArray<double> AreaUpTo;
+			double Area = 0.0;
+			for (int32 Index = 0; Index + 2 < Indices.Num(); Index += 3)
+			{
+				const FVector A = Corner(Index);
+				Area += FVector::CrossProduct(Corner(Index + 1) - A, Corner(Index + 2) - A).Size();
+				AreaUpTo.Add(Area);
+			}
+			if (Area <= 0.0) continue;
+
+			FRandomStream Stream(1); // the same points every frame, so a still scene keeps a still box
+			for (int32 Point = 0; Point < PointsPerMesh; ++Point)
+			{
+				const double Target = Area * (Point + 0.5) / PointsPerMesh;
+				const int32 Triangle = FMath::Min(Algo::LowerBound(AreaUpTo, Target), AreaUpTo.Num() - 1) * 3;
+				double U = Stream.FRand(), V = Stream.FRand();
+				if (U + V > 1.0) { U = 1.0 - U; V = 1.0 - V; }
+				const FVector A = Corner(Triangle);
+				OutPoints.Add(A + (Corner(Triangle + 1) - A) * U + (Corner(Triangle + 2) - A) * V);
+			}
+		}
 	}
 
 	// All UObject-derived values have already been snapshotted. The queue owns this task across EndPlay.
@@ -186,8 +233,32 @@ void UAeroRgbCameraComponent::BeginPlay()
 	RenderTarget->UpdateResourceImmediate(true);
 	SceneCapture->TextureTarget = RenderTarget;
 	SceneCapture->FOVAngle = FOVAngle;
+
+	DepthTarget = NewObject<UTextureRenderTarget2D>(this, TEXT("RT_Depth"));
+	DepthTarget->RenderTargetFormat = ETextureRenderTargetFormat::RTF_R32f;
+	DepthTarget->ClearColor = FLinearColor::Black;
+	DepthTarget->InitAutoFormat(ResolutionX, ResolutionY);
+	DepthTarget->UpdateResourceImmediate(true);
+	DepthCapture = NewObject<USceneCaptureComponent2D>(this, TEXT("DepthCapture"));
+	DepthCapture->SetupAttachment(SceneCapture);
+	DepthCapture->bCaptureEveryFrame = false;
+	DepthCapture->bCaptureOnMovement = false;
+	DepthCapture->CaptureSource = ESceneCaptureSource::SCS_SceneDepth;
+	DepthCapture->FOVAngle = FOVAngle;
+	DepthCapture->TextureTarget = DepthTarget;
+	DepthCapture->HiddenActors.AddUnique(GetOwner());
+	DepthCapture->RegisterComponent();
 	// The sensor mounts at the airframe origin. Keep the vehicle out of its own optics.
 	SceneCapture->HiddenActors.AddUnique(GetOwner());
+}
+
+bool UAeroRgbCameraComponent::ReadSceneDepth(TArray<FLinearColor>& OutDepth) const
+{
+	if (!DepthCapture || !DepthTarget) return false;
+	DepthCapture->CaptureScene();
+	FTextureRenderTargetResource* Resource = DepthTarget->GameThread_GetRenderTargetResource();
+	return Resource && Resource->ReadLinearColorPixels(OutDepth, FReadSurfaceDataFlags(RCM_MinMax))
+		&& OutDepth.Num() == ResolutionX * ResolutionY;
 }
 
 void UAeroRgbCameraComponent::CaptureSample(double SimulationSeconds)
@@ -422,9 +493,16 @@ FString UAeroRgbCameraComponent::BuildImageAnnotations(TSharedRef<FJsonObject> R
 
 	TArray<FAeroDisasterInstance> Instances;
 	Disasters->GetInstances(Instances);
+	TMap<FString, const AAeroDisasterActor*> Actors;
+	for (TActorIterator<AAeroDisasterActor> It(World); It; ++It)
+	{
+		Actors.Add(It->MakeInstanceSnapshot().InstanceId, *It);
+	}
 
 	const FVector CameraLocation = GetComponentLocation();
 	int32 VisibleCount = 0;
+	TArray<FLinearColor> Depth;
+	bool bDepthRequested = false;
 
 	for (const FAeroDisasterInstance& Instance : Instances)
 	{
@@ -441,54 +519,70 @@ FString UAeroRgbCameraComponent::BuildImageAnnotations(TSharedRef<FJsonObject> R
 
 		const double RadiusCm = FMath::Max(static_cast<double>(Instance.AffectedRadiusCm), 100.0);
 
-		// Silhouette proxy: the footprint ring at ground level and the same ring one footprint radius up.
-		// Two rings bracket the flame body and the smoke column without needing per-vertex geometry.
+		// Box what the picture shows: points on the hazard's own meshes, kept when nothing drawn is nearer.
+		// Depth rather than a collision trace, because trees have no collision but do hide a hazard.
 		double MinX = 1.0;
 		double MinY = 1.0;
 		double MaxX = 0.0;
 		double MaxY = 0.0;
-		bool bInFrame = false;
-
-		for (int32 Ring = 0; Ring < 2; ++Ring)
+		int32 InFrame = 0;
+		int32 Visible = 0;
+		TArray<FVector> Points;
+		if (const AAeroDisasterActor* const* Hazard = Actors.Find(Instance.InstanceId))
 		{
-			const double RingZ = Instance.Origin.Z + (Ring == 0 ? 0.0 : RadiusCm);
-			for (int32 Step = 0; Step < 8; ++Step)
+			SampleHazardSurface(**Hazard, 800, Points);
+		}
+		const FTransform CameraInverse = SceneCapture->GetComponentTransform().Inverse();
+		for (const FVector& Point : Points)
+		{
+			FVector2D Normalised;
+			if (!ProjectToImage(Point, Normalised)) continue;
+			++InFrame;
+			if (!bDepthRequested)
 			{
-				const double Angle = (2.0 * PI * Step) / 8.0;
-				const FVector Point(
-					Instance.Origin.X + FMath::Cos(Angle) * RadiusCm,
-					Instance.Origin.Y + FMath::Sin(Angle) * RadiusCm,
-					RingZ);
-
-				FVector2D Normalised;
-				if (!ProjectToImage(Point, Normalised))
+				bDepthRequested = true;
+				if (!ReadSceneDepth(Depth))
 				{
-					continue;
+					Depth.Reset();
+					UE_LOG(LogAeroSentinel, Warning, TEXT("%s: no scene depth; hidden hazards may be labelled"), *SensorName);
 				}
-
-				bInFrame = true;
-				MinX = FMath::Min(MinX, Normalised.X);
-				MinY = FMath::Min(MinY, Normalised.Y);
-				MaxX = FMath::Max(MaxX, Normalised.X);
-				MaxY = FMath::Max(MaxY, Normalised.Y);
 			}
+			if (!Depth.IsEmpty())
+			{
+				// The farthest of the 3x3 pixels around the point: a surface seen edge-on changes depth
+				// by more than the tolerance within one pixel.
+				const int32 PixelX = FMath::Min(static_cast<int32>(Normalised.X * ResolutionX), ResolutionX - 1);
+				const int32 PixelY = FMath::Min(static_cast<int32>(Normalised.Y * ResolutionY), ResolutionY - 1);
+				double Farthest = 0.0;
+				for (int32 Y = FMath::Max(PixelY - 1, 0); Y <= FMath::Min(PixelY + 1, ResolutionY - 1); ++Y)
+				{
+					for (int32 X = FMath::Max(PixelX - 1, 0); X <= FMath::Min(PixelX + 1, ResolutionX - 1); ++X)
+					{
+						Farthest = FMath::Max(Farthest, static_cast<double>(Depth[Y * ResolutionX + X].R));
+					}
+				}
+				const double Distance = CameraInverse.TransformPosition(Point).X;
+				if (Distance > Farthest + FMath::Max(20.0, Distance * 0.004)) continue;
+			}
+			++Visible;
+			MinX = FMath::Min(MinX, Normalised.X);
+			MinY = FMath::Min(MinY, Normalised.Y);
+			MaxX = FMath::Max(MaxX, Normalised.X);
+			MaxY = FMath::Max(MaxY, Normalised.Y);
 		}
 
-		if (!bInFrame)
+		if (InFrame == 0)
 		{
 			continue;
 		}
 
-		// A hazard beyond a ridge still projects into the frame but is not in the picture. The trace stops
-		// just short of the footprint so the ground the hazard stands on cannot occlude it against itself.
+		// A few points glimpsed between leaves, or a speck a few pixels wide, is not something to learn from.
+		const double VisibleFraction = static_cast<double>(Visible) / FMath::Max(Points.Num(), 1);
+		const bool bOccluded = VisibleFraction < 0.04
+			|| (MaxX - MinX) * ResolutionX < 8.0 || (MaxY - MinY) * ResolutionY < 8.0;
 		const FVector Centre = Instance.Origin + FVector(0.0, 0.0, RadiusCm * 0.5);
-		const FVector TraceEnd = CameraLocation + (Centre - CameraLocation) * 0.98;
-		FHitResult Hit;
-		FCollisionQueryParams Query(SCENE_QUERY_STAT(AeroAnnotationOcclusion), false, GetOwner());
-		const bool bOccluded = World->LineTraceSingleByChannel(Hit, CameraLocation, TraceEnd, ECC_Visibility, Query);
 
-		// The mask polygon is the same ground ring the box is built from, sampled finer because a polygon
-		// is a silhouette and eight points of one are visibly an octagon. Projected without the frame test
+		// The mask polygon is the ground footprint, not the visible outline that the box follows. Projected without the frame test
 		// so a footprint hanging off the edge still contributes the part of it that is on screen.
 		TArray<FVector2D> MaskNormalised;
 		if (OutMaskPixels.Num() > 0)
@@ -512,8 +606,8 @@ FString UAeroRgbCameraComponent::BuildImageAnnotations(TSharedRef<FJsonObject> R
 
 		const double BoxLeft = FMath::Clamp(MinX, 0.0, 1.0);
 		const double BoxTop = FMath::Clamp(MinY, 0.0, 1.0);
-		const double BoxWidth = FMath::Clamp(MaxX, 0.0, 1.0) - BoxLeft;
-		const double BoxHeight = FMath::Clamp(MaxY, 0.0, 1.0) - BoxTop;
+		const double BoxWidth = FMath::Max(FMath::Clamp(MaxX, 0.0, 1.0) - BoxLeft, 0.0);
+		const double BoxHeight = FMath::Max(FMath::Clamp(MaxY, 0.0, 1.0) - BoxTop, 0.0);
 
 		TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
 		Entry->SetStringField(TEXT("instance_id"), Instance.InstanceId);
@@ -523,6 +617,7 @@ FString UAeroRgbCameraComponent::BuildImageAnnotations(TSharedRef<FJsonObject> R
 		Entry->SetNumberField(TEXT("severity"), Instance.Severity);
 		Entry->SetNumberField(TEXT("distance_to_camera_cm"), FVector::Dist(CameraLocation, Centre));
 		Entry->SetBoolField(TEXT("occluded"), bOccluded);
+		Entry->SetNumberField(TEXT("visible_fraction"), VisibleFraction);
 		Entry->SetNumberField(TEXT("bbox_x_center"), BoxLeft + BoxWidth * 0.5);
 		Entry->SetNumberField(TEXT("bbox_y_center"), BoxTop + BoxHeight * 0.5);
 		Entry->SetNumberField(TEXT("bbox_width"), BoxWidth);
@@ -575,7 +670,7 @@ FString UAeroRgbCameraComponent::BuildImageAnnotations(TSharedRef<FJsonObject> R
 	Record->SetStringField(TEXT("segmentation_format"), OutMaskPixels.Num() > 0
 		? TEXT("polygon_x_y_normalised_plus_mask_png")
 		: TEXT("polygon_x_y_normalised"));
-	Record->SetStringField(TEXT("occlusion_method"), TEXT("footprint_centre_line_trace"));
+	Record->SetStringField(TEXT("occlusion_method"), TEXT("hazard_mesh_points_against_scene_depth"));
 	Record->SetNumberField(TEXT("hazards_in_scene"), Instances.Num());
 	Record->SetNumberField(TEXT("hazards_in_frame"), Entries.Num());
 	Record->SetNumberField(TEXT("hazards_visible"), VisibleCount);

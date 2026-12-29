@@ -129,6 +129,7 @@ void AAeroLandslideActor::ApplyDisasterState()
 
 	const bool bVisible = Severity > KINDA_SMALL_NUMBER;
 	DebrisMass->SetVisibility(bVisible);
+	PaintMesh(DebrisMass, FLinearColor(0.20f, 0.10f, 0.045f));
 
 	if (!bVisible)
 	{

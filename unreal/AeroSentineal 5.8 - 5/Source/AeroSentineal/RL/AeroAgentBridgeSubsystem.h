@@ -7,6 +7,7 @@
 #include "AeroAgentBridgeSubsystem.generated.h"
 
 class AAeroDronePawn;
+class FSocket;
 
 /**
  * Step/reset control bridge between this simulation and an external training process.
@@ -35,6 +36,10 @@ class AAeroDronePawn;
  * Files rather than sockets on purpose: it needs only the Json module this project already uses for
  * dataset records, it survives an editor restart, and a training run can be inspected after the fact
  * by looking at the last action and observation on disk.
+ *
+ * Long training runs spend most of each step waiting on those files, so `-AeroBridgePort=<port>` adds a
+ * socket on 127.0.0.1 carrying the same JSON, one message per line. While a trainer is connected the
+ * files are not read. The dashboard and its missions always use the files.
  */
 UCLASS()
 class AEROSENTINEAL_API UAeroAgentBridgeSubsystem : public UWorldSubsystem
@@ -72,6 +77,19 @@ protected:
 	void WatchForAction();
 	FDateTime WatchedActionStamp;
 	bool bWatchingForAction = false;
+
+	/** With -AeroBridgePort: answers the connected trainer, several steps per frame when nothing is rendered. */
+	void OpenTrainerPort();
+	void ServeTrainer();
+	void CloseTrainer();
+	/** Moves one complete line from the socket into TrainerAction. */
+	bool ReceiveTrainerAction();
+	void SendToTrainer(const FString& Message);
+
+	FSocket* TrainerPort = nullptr;
+	FSocket* Trainer = nullptr;
+	TArray<uint8> TrainerBytes;
+	FString TrainerAction;
 
 	AAeroDronePawn* ResolveDrone();
 

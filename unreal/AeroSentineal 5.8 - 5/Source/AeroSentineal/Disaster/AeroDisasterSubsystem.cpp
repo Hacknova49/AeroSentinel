@@ -321,7 +321,8 @@ void UAeroDisasterSubsystem::StartScenario(int32 Seed)
 
 		// Stagger the triggers so the drone never faces all four at once: an episode has to contain a
 		// decision about where to spend its battery, not a single four-way emergency.
-		const float TriggerDelay = 15.0f + Stream.FRandRange(0.0f, 150.0f);
+		const float TriggerDelay = 15.0f + Stream.FRandRange(0.0f,
+			FMath::Max(GetDefault<UAeroSimSettings>()->HazardStartSpreadSimSeconds, 0.0f));
 
 		if (SpawnOne(Placement.Type, SpawnOrigin, TriggerDelay, Stream))
 		{
@@ -352,6 +353,13 @@ void UAeroDisasterSubsystem::ResetScenario(int32 Seed)
 {
 	DestroyScenarioInstances(false);
 	StartScenario(Seed);
+}
+
+void UAeroDisasterSubsystem::BeginNewRun()
+{
+	// The recorder goes too: it keeps the path of the run it was spawned in.
+	DestroyScenarioInstances(true);
+	ScenarioRunId.Reset();
 }
 
 void UAeroDisasterSubsystem::EndExperimentRecording(const FString& ExpectedRun)

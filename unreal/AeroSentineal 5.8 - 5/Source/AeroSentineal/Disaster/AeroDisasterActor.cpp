@@ -1,6 +1,8 @@
 // Copyright AeroSentinel. All Rights Reserved.
 
 #include "Disaster/AeroDisasterActor.h"
+#include "Components/StaticMeshComponent.h"
+#include "Materials/MaterialInstanceDynamic.h"
 
 #include "Components/SceneComponent.h"
 #include "Engine/World.h"
@@ -306,6 +308,18 @@ FAeroDisasterInstance AAeroDisasterActor::MakeInstanceSnapshot() const
 	Snapshot.FireIntensity = SelfTruth.FireIntensity;
 
 	return Snapshot;
+}
+
+void AAeroDisasterActor::PaintMesh(UStaticMeshComponent* Mesh, const FLinearColor& Colour)
+{
+	if (!Mesh || Cast<UMaterialInstanceDynamic>(Mesh->GetMaterial(0))) return;
+	if (UMaterialInterface* Base = LoadObject<UMaterialInterface>(nullptr,
+		TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial")))
+	{
+		UMaterialInstanceDynamic* Material = UMaterialInstanceDynamic::Create(Base, Mesh);
+		Material->SetVectorParameterValue(TEXT("Color"), Colour);
+		for (int32 Slot = 0; Slot < Mesh->GetNumMaterials(); ++Slot) Mesh->SetMaterial(Slot, Material);
+	}
 }
 
 void AAeroDisasterActor::ResetForEpisode()

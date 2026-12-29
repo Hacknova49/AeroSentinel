@@ -1,4 +1,5 @@
 import json
+import socket
 import threading
 import time
 
@@ -95,3 +96,75 @@ def test_unreal_bridge_rejects_unsafe_commands_before_writing(tmp_path):
 def test_unreal_bridge_rejects_invalid_scenario_seed(tmp_path, seed):
     with pytest.raises(ValueError, match="scenario seed"):
         UnrealAgentBridge(tmp_path).reset(seed=seed)
+
+
+def _socket_unreal(server, actions, replies):
+    """Answers each action; ``replies`` may replace the bytes sent for a step or close the connection."""
+    while True:
+        try:
+            connection, _ = server.accept()
+        except OSError:
+            return
+        with connection, connection.makefile("rb") as lines:
+            for line in lines:
+                action = json.loads(line)
+                actions.append(action)
+                payload = {
+                    "session": action["session"], "step": action["step"], "state": 0, "episode_seconds": 0.1,
+                    "goal_radius_cm": 500.0, "pos": [0.0] * 3, "vel": [0.0] * 3, "yaw": 0.0,
+                    "step_duration_seconds": 0.1, "obs": [0.0] * 21, "reward": 0.5,
+                    "terminated": False, "truncated": False,
+                }
+                reply = replies.get(action["step"], lambda answer: [answer])(json.dumps(payload).encode() + b"\n")
+                if reply is None:
+                    break
+                for part in reply:
+                    connection.sendall(part)
+                    time.sleep(0.01)
+
+
+@pytest.fixture
+def socket_unreal():
+    server = socket.create_server(("127.0.0.1", 0))
+    actions, replies = [], {}
+    threading.Thread(target=_socket_unreal, args=(server, actions, replies), daemon=True).start()
+    yield server.getsockname()[1], actions, replies
+    server.close()
+
+
+def test_socket_bridge_joins_split_answers_and_skips_other_steps(tmp_path, socket_unreal):
+    port, actions, replies = socket_unreal
+    replies[1] = lambda answer: [answer.replace(b'"step": 1', b'"step": 0') + answer[:40], answer[40:]]
+    bridge = UnrealAgentBridge(tmp_path, port=port)
+
+    assert bridge.reset(seed=7, new_run=True).step == 0
+    assert bridge.step(100.0, 0.0, 0.0).step == 1
+    bridge.close()
+
+    assert actions[0]["scenario_seed"] == 7 and actions[0]["new_run"] is True
+    assert actions[1]["vx"] == 100.0
+    assert not list(tmp_path.iterdir()), "the socket needs no files"
+
+
+def test_socket_bridge_reconnects_for_the_next_episode_after_losing_unreal(tmp_path, socket_unreal):
+    port, _, replies = socket_unreal
+    replies[1] = lambda answer: None
+    bridge = UnrealAgentBridge(tmp_path, port=port, timeout_seconds=1.0)
+    bridge.reset(seed=1)
+    with pytest.raises(OSError):
+        bridge.step(0.0, 0.0, 0.0)
+    with pytest.raises(RuntimeError, match="reset"):
+        bridge.step(0.0, 0.0, 0.0)
+
+    replies.clear()
+    bridge.reset(seed=2)
+    assert bridge.step(0.0, 0.0, 0.0).step == 1
+    bridge.close()
+
+
+def test_socket_bridge_times_out_instead_of_waiting_forever(tmp_path, socket_unreal):
+    port, _, replies = socket_unreal
+    replies[0] = lambda answer: []
+    bridge = UnrealAgentBridge(tmp_path, port=port, timeout_seconds=0.3)
+    with pytest.raises(TimeoutError, match="did not answer"):
+        bridge.reset(seed=1)

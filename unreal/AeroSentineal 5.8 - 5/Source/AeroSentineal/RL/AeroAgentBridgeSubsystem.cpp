@@ -20,11 +20,15 @@
 #include "Misc/CommandLine.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/Parse.h"
+#include "Interfaces/IPv4/IPv4Address.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "Sensors/AeroSensorComponent.h"
 #include "Sensors/AeroWaterLevelSensorComponent.h"
+#include "SocketSubsystem.h"
+#include "Sockets.h"
 #include "TimerManager.h"
 #include "World/AeroWeatherDirector.h"
 #if WITH_DEV_AUTOMATION_TESTS
@@ -188,6 +192,13 @@ void UAeroAgentBridgeSubsystem::Deinitialize()
 		World->GetTimerManager().ClearTimer(PollTimer);
 	}
 
+	CloseTrainer();
+	if (TrainerPort)
+	{
+		TrainerPort->Close();
+		ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(TrainerPort);
+		TrainerPort = nullptr;
+	}
 	ReleaseClock();
 
 	Super::Deinitialize();
@@ -234,10 +245,12 @@ void UAeroAgentBridgeSubsystem::SetBridgeEnabled(bool bEnabled)
 
 		UE_LOG(LogAeroSentinel, Log, TEXT("Agent bridge enabled: action=%s observation=%s at %.0f Hz"),
 			*GetActionFilePath(), *GetObservationFilePath(), PollHz);
+		OpenTrainerPort();
 	}
 	else
 	{
 		World->GetTimerManager().ClearTimer(PollTimer);
+		CloseTrainer();
 		ReleaseClock();
 
 		// Hand the airframe back to its own mission rather than leaving it frozen under a dead policy.
@@ -288,9 +301,116 @@ AAeroDronePawn* UAeroAgentBridgeSubsystem::ResolveDrone()
 	return Drone;
 }
 
+void UAeroAgentBridgeSubsystem::OpenTrainerPort()
+{
+	int32 Port = 0;
+	if (TrainerPort || !FParse::Value(FCommandLine::Get(), TEXT("AeroBridgePort="), Port)) return;
+
+	ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+	TrainerPort = Sockets ? Sockets->CreateSocket(NAME_Stream, TEXT("AeroTrainerPort"), false) : nullptr;
+	if (!TrainerPort) return;
+	const TSharedRef<FInternetAddr> Address = Sockets->CreateInternetAddr();
+	Address->SetIp(FIPv4Address(127, 0, 0, 1).Value); // This computer only.
+	Address->SetPort(Port);
+	if (!TrainerPort->SetNonBlocking(true) || !TrainerPort->Bind(*Address) || !TrainerPort->Listen(1))
+	{
+		UE_LOG(LogAeroSentinel, Error, TEXT("Agent bridge could not listen on 127.0.0.1:%d; the files still work."), Port);
+		Sockets->DestroySocket(TrainerPort);
+		TrainerPort = nullptr;
+		return;
+	}
+	UE_LOG(LogAeroSentinel, Log, TEXT("Agent bridge is ready for a trainer on 127.0.0.1:%d"), Port);
+	GetWorld()->GetTimerManager().SetTimerForNextTick(this, &UAeroAgentBridgeSubsystem::ServeTrainer);
+}
+
+void UAeroAgentBridgeSubsystem::ServeTrainer()
+{
+	if (!TrainerPort) return;
+
+	bool bPending = false;
+	if (!Trainer && TrainerPort->HasPendingConnection(bPending) && bPending)
+	{
+		Trainer = TrainerPort->Accept(TEXT("AeroTrainer"));
+		if (Trainer)
+		{
+			Trainer->SetNonBlocking(true);
+			Trainer->SetNoDelay(true);
+		}
+	}
+
+	// Each action advances the simulation by itself, so without a picture to draw there is no reason to
+	// spend a frame per step. Camera frames do need one: their pixels are read back by later frames.
+	const bool bOneStepPerFrame = FApp::CanEverRender();
+	const double FrameEnd = FPlatformTime::Seconds() + 0.1;
+	while (Trainer)
+	{
+		if (ReceiveTrainerAction())
+		{
+			PollBridge();
+			if (bOneStepPerFrame || FPlatformTime::Seconds() >= FrameEnd) break;
+			continue;
+		}
+		const double Left = FrameEnd - FPlatformTime::Seconds();
+		if (!Trainer || OwnerToken.IsEmpty() || bOneStepPerFrame || Left <= 0. ||
+			!Trainer->Wait(ESocketWaitConditions::WaitForRead, FTimespan::FromSeconds(Left))) break;
+	}
+	GetWorld()->GetTimerManager().SetTimerForNextTick(this, &UAeroAgentBridgeSubsystem::ServeTrainer);
+}
+
+bool UAeroAgentBridgeSubsystem::ReceiveTrainerAction()
+{
+	uint8 Buffer[4096];
+	int32 Count = 0;
+	do
+	{
+		if (!Trainer->Recv(Buffer, sizeof(Buffer), Count) || TrainerBytes.Num() > 1024 * 1024)
+		{
+			CloseTrainer();
+			return false;
+		}
+		TrainerBytes.Append(Buffer, Count);
+	}
+	while (Count == sizeof(Buffer));
+
+	const int32 End = TrainerBytes.Find(static_cast<uint8>('\n'));
+	if (End == INDEX_NONE) return false;
+	TrainerAction = FString(FUTF8ToTCHAR(reinterpret_cast<const ANSICHAR*>(TrainerBytes.GetData()), End));
+	TrainerBytes.RemoveAt(0, End + 1, EAllowShrinking::No);
+	return true;
+}
+
+void UAeroAgentBridgeSubsystem::SendToTrainer(const FString& Message)
+{
+	const FTCHARToUTF8 Bytes(*(Message + TEXT("\n")));
+	for (int32 Sent = 0; Sent < Bytes.Length();)
+	{
+		int32 Count = 0;
+		if (!Trainer->Send(reinterpret_cast<const uint8*>(Bytes.Get()) + Sent, Bytes.Length() - Sent, Count) ||
+			(Count == 0 && !Trainer->Wait(ESocketWaitConditions::WaitForWrite, FTimespan::FromSeconds(1))))
+		{
+			CloseTrainer();
+			return;
+		}
+		Sent += Count;
+	}
+}
+
+void UAeroAgentBridgeSubsystem::CloseTrainer()
+{
+	if (!Trainer) return;
+	Trainer->Close();
+	ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(Trainer);
+	Trainer = nullptr;
+	TrainerBytes.Reset();
+	TrainerAction.Reset();
+	ReleaseClock();
+	UE_LOG(LogAeroSentinel, Log, TEXT("Agent bridge: trainer disconnected."));
+}
+
 void UAeroAgentBridgeSubsystem::WatchForAction()
 {
 	bWatchingForAction = false;
+	if (Trainer) return;
 	// Dashboard missions are paced in real time, so only training sessions are hurried along.
 	if (!bBridgeEnabled || OwnerToken.IsEmpty() || !ManagedRunId.IsEmpty()) return;
 	const FDateTime Stamp = IFileManager::Get().GetTimeStamp(*GetActionFilePath());
@@ -322,7 +442,13 @@ void UAeroAgentBridgeSubsystem::PollBridge()
 	const FString ActionPath = GetActionFilePath();
 	FString RawJson;
 	TSharedPtr<FJsonObject> Action;
-	if (FFileHelper::LoadFileToString(RawJson, *ActionPath) && RawJson != LastActionPayload)
+	if (Trainer)
+	{
+		RawJson = MoveTemp(TrainerAction);
+		TrainerAction.Reset();
+	}
+	else FFileHelper::LoadFileToString(RawJson, *ActionPath);
+	if (!RawJson.IsEmpty() && RawJson != LastActionPayload)
 	{
 		if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(RawJson), Action)) Action.Reset();
 	}
@@ -518,6 +644,9 @@ void UAeroAgentBridgeSubsystem::PollBridge()
 		}
 		else
 		{
+			bool bNewRun = false;
+			auto* Disasters = GetWorld()->GetSubsystem<UAeroDisasterSubsystem>();
+			if (Action->TryGetBoolField(TEXT("new_run"), bNewRun) && bNewRun && Disasters) Disasters->BeginNewRun();
 			Drone->ResetEpisodeWithScenarioSeed(ScenarioSeed);
 		}
 		Drone->SetExternalControlActive(true);
@@ -527,7 +656,7 @@ void UAeroAgentBridgeSubsystem::PollBridge()
 		LastExchangeUtc = FDateTime::UtcNow();
 		ExpiredManagedSession.Reset();
 		Clock->SetExternallyStepped(true);
-		if (ManagedRunId.IsEmpty() && !bWatchingForAction)
+		if (ManagedRunId.IsEmpty() && !Trainer && !bWatchingForAction)
 		{
 			bWatchingForAction = true;
 			GetWorld()->GetTimerManager().SetTimerForNextTick(this, &UAeroAgentBridgeSubsystem::WatchForAction);
@@ -772,7 +901,7 @@ void UAeroAgentBridgeSubsystem::WriteObservation(int32 Step, const FString& Erro
 		bTerminated || bTruncated);
 
 	FString Serialized;
-	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Serialized);
+	const auto Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Serialized);
 	if (!FJsonSerializer::Serialize(Root, Writer))
 	{
 		Writer->Close();
@@ -780,6 +909,11 @@ void UAeroAgentBridgeSubsystem::WriteObservation(int32 Step, const FString& Erro
 		return;
 	}
 	Writer->Close();
+	if (Trainer)
+	{
+		SendToTrainer(Serialized);
+		return;
+	}
 
 	const FString ObservationPath = GetObservationFilePath();
 	const FString PendingPath = ObservationPath + TEXT(".tmp");

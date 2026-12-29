@@ -150,6 +150,9 @@ protected:
 	/** Move the geometry and lights to match Phase/Severity. Runs every tick while the actor exists. */
 	virtual void ApplyDisasterState();
 
+	/** Give one of this hazard's meshes a plain colour. Without it, every hazard is the engine's default grey. */
+	static void PaintMesh(class UStaticMeshComponent* Mesh, const FLinearColor& Colour);
+
 	/**
 	 * Footprint radius for a realised severity, cm.
 	 *

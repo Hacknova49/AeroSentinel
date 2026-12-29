@@ -121,5 +121,15 @@ protected:
 		const TArray<FVector2D>& PixelPoints, uint8 Value);
 
 private:
+	/** Distance along the optical axis to whatever each pixel shows, for the frame just captured. */
+	bool ReadSceneDepth(TArray<FLinearColor>& OutDepth) const;
+
+	/** Same view as SceneCapture, but holding scene depth. It decides which parts of a hazard are visible. */
+	UPROPERTY()
+	TObjectPtr<USceneCaptureComponent2D> DepthCapture;
+
+	UPROPERTY()
+	TObjectPtr<UTextureRenderTarget2D> DepthTarget;
+
 	TArray<TWeakPtr<FImageWriteTask>> PendingImages;
 };

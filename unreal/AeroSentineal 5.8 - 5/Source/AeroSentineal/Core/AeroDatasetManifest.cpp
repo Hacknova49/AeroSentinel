@@ -121,7 +121,7 @@ FString AeroDataset::GetLabelTaxonomyVersion()
 {
 	// Bumped because the class count grew from 4 to 5. Indices 0-3 are unchanged, so a consumer can
 	// keep training on the old columns, but a manifest that claims /1 is now wrong about the last one.
-	return TEXT("aero.labels/2");
+	return TEXT("aero.labels/3");
 }
 
 int32 AeroDataset::GetLabelClassCount()
@@ -156,7 +156,7 @@ int32 AeroDataset::GetLabelClassIndex(EAeroDisasterType Type)
 
 FString AeroDataset::WriteRunManifest(const UWorld* World)
 {
-	if (!World)
+	if (!World || !AeroRecord::IsRecording())
 	{
 		return FString();
 	}

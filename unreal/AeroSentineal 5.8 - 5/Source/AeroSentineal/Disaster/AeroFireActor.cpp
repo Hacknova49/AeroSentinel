@@ -62,10 +62,12 @@ void AAeroFireActor::ApplyDisasterState()
 	if (FireCore)
 	{
 		FireCore->SetVisibility(bVisible);
+		PaintMesh(FireCore, FLinearColor(1.0f, 0.22f, 0.02f));
 	}
 	if (SmokeColumn)
 	{
 		SmokeColumn->SetVisibility(bVisible);
+		PaintMesh(SmokeColumn, FLinearColor(0.05f, 0.05f, 0.055f));
 	}
 	if (FireLight)
 	{

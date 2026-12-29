@@ -46,6 +46,7 @@ void AAeroFloodActor::ApplyDisasterState()
 
 	const bool bVisible = Severity > KINDA_SMALL_NUMBER;
 	WaterSurface->SetVisibility(bVisible);
+	PaintMesh(WaterSurface, FLinearColor(0.17f, 0.12f, 0.06f));
 
 	if (!bVisible)
 	{

@@ -94,6 +94,7 @@ void AAeroEarthquakeActor::ApplyDisasterState()
 
 	const bool bVisible = Severity > KINDA_SMALL_NUMBER;
 	Rupture->SetVisibility(bVisible);
+	PaintMesh(Rupture, FLinearColor(0.07f, 0.05f, 0.035f));
 	if (!bVisible)
 	{
 		return;
