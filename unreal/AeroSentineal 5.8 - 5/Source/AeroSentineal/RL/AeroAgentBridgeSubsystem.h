@@ -125,6 +125,10 @@ private:
 	FString ManagedRunId;
 	FString CommandId;
 	double LastHeartbeatSeconds = -100.0;
+	/** Send instruments and hazards along with each observation, as an agent in the living world needs. */
+	bool bReportWorld = false;
+	/** First seed and number of world plans to send with the next observation. */
+	FIntPoint PlanSeeds = FIntPoint::ZeroValue;
 	bool bTargetReached = false;
 	float ManagedSpeedMultiplier = 1.0f;
 	float LastManagedStepSeconds = 0.05f;

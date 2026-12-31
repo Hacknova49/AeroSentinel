@@ -1,6 +1,8 @@
 // Copyright AeroSentinel. All Rights Reserved.
 
 #include "Disaster/AeroDisasterActor.h"
+
+#include "Disaster/AeroHazardVisuals.h"
 #include "Components/StaticMeshComponent.h"
 #include "Materials/MaterialInstanceDynamic.h"
 
@@ -60,6 +62,7 @@ void AAeroDisasterActor::BeginPlay()
 
 void AAeroDisasterActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	ChangeWorld(false);
 	if (UWorld* World = GetWorld())
 	{
 		if (UAeroSimClockSubsystem* Clock = World->GetSubsystem<UAeroSimClockSubsystem>())
@@ -226,7 +229,33 @@ void AAeroDisasterActor::UpdateLifecycle()
 
 void AAeroDisasterActor::ApplyDisasterState()
 {
-	// The base hazard owns no geometry. Every concrete hazard drives its own representation.
+	const bool bActive = Severity > KINDA_SMALL_NUMBER;
+	ChangeWorld(bActive);
+	if (!AeroHazard::CanDraw()) return;
+	if (IsHidden() == bActive) SetActorHiddenInGame(!bActive);
+	if (bActive) DrawHazard();
+}
+
+float AAeroDisasterActor::GetReachedSeverity() const
+{
+	return Phase == EAeroDisasterPhase::Receding || Phase == EAeroDisasterPhase::Terminated ? FMath::Clamp(PeakSeverity, 0.0f, 1.0f) : Severity;
+}
+
+double AAeroDisasterActor::GetSecondsToSeverity(float Fraction) const
+{
+	return Fraction <= 0.05f ? TriggerDurationSimSeconds * FMath::Max(Fraction, 0.0f) / 0.05
+		: TriggerDurationSimSeconds + DevelopDurationSimSeconds * (FMath::Min(Fraction, 1.0f) - 0.05) / 0.95;
+}
+
+float AAeroDisasterActor::GetTraceStrength() const
+{
+	return Phase == EAeroDisasterPhase::Receding ? FMath::Clamp(SeverityFraction / 0.12f, 0.0f, 1.0f) : 1.0f;
+}
+
+FVector AAeroDisasterActor::GetWindVelocity() const
+{
+	const AAeroWeatherDirector* Weather = GetWeatherDirector();
+	return Weather ? Weather->GetWindVelocity() : FVector::ZeroVector;
 }
 
 FVector AAeroDisasterActor::GetFootprintCentre() const
@@ -308,18 +337,6 @@ FAeroDisasterInstance AAeroDisasterActor::MakeInstanceSnapshot() const
 	Snapshot.FireIntensity = SelfTruth.FireIntensity;
 
 	return Snapshot;
-}
-
-void AAeroDisasterActor::PaintMesh(UStaticMeshComponent* Mesh, const FLinearColor& Colour)
-{
-	if (!Mesh || Cast<UMaterialInstanceDynamic>(Mesh->GetMaterial(0))) return;
-	if (UMaterialInterface* Base = LoadObject<UMaterialInterface>(nullptr,
-		TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial")))
-	{
-		UMaterialInstanceDynamic* Material = UMaterialInstanceDynamic::Create(Base, Mesh);
-		Material->SetVectorParameterValue(TEXT("Color"), Colour);
-		for (int32 Slot = 0; Slot < Mesh->GetNumMaterials(); ++Slot) Mesh->SetMaterial(Slot, Material);
-	}
 }
 
 void AAeroDisasterActor::ResetForEpisode()

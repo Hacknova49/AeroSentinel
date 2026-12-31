@@ -3,8 +3,9 @@
 Without ``--images`` nothing is rendered and only sensor values are kept, which is all the risk models
 need. With it, RGB and thermal frames are saved with their boxes and masks for the detection models.
 
-A scripted pilot circles every hazard site from before its onset until after its peak. It reads the
-sites from the ground truth: this produces training data, and is not an example of autonomy.
+Each scenario is a living world: its weather evolves, and hazards follow from it. A scripted pilot visits
+the sites from before their onset until after their peak. It reads them from the ground truth: this
+produces training data, and is not an example of autonomy (``autonomy.train_patrol`` is).
 """
 from __future__ import annotations
 
@@ -25,17 +26,18 @@ _CRUISE_CM_S = 1_400.0
 _MINIMUM_FREE_GB = 3.0
 
 
-def hazard_sites(records: Path, run_id: str, *, skip: tuple[str, ...] = ()) -> list[np.ndarray]:
-    """Origins, in world centimetres, of the hazards in a run's ground-truth timeline."""
-    sites: dict[str, np.ndarray] = {}
-    for path in (records / "GroundTruth").glob(f"*/{run_id}/*.jsonl"):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            row = json.loads(line)
-            if row["disaster_type"] in skip:
-                continue
-            origin = row["origin_cm"]
-            sites[row["instance_id"]] = np.array([origin["x"], origin["y"], origin["z"]], dtype=float)
-    return list(sites.values())
+_LABELS = "aero.labels/4"  # written by the simulation into every recording
+# No risk model forecasts these, so hovering over them would teach it nothing.
+_NOT_FORECAST = ("Earthquake", "StormDamage", "Avalanche")
+
+
+def hazard_sites(observation: UnrealAgentObservation, rng: random.Random, *, skip: tuple[str, ...] = ()) -> list[np.ndarray]:
+    """Origins, in world centimetres, of the hazards of this world, topped up to three with places where nothing happens."""
+    sites = [np.array(hazard["at"], dtype=float) for hazard in observation.world["hazards"] if hazard["type"] not in skip]
+    while len(sites) < 3:
+        x, y, z = observation.position
+        sites.append(np.array([x + rng.uniform(-40_000, 40_000), y + rng.uniform(-40_000, 40_000), z]))
+    return sites
 
 
 def orbit_command(
@@ -75,38 +77,31 @@ def orbit_command(
 
 
 def collect_run(
-    bridge: UnrealAgentBridge, records: Path, seed: int, *, seconds: float, visit_seconds: float, hover: bool = False
+    bridge: UnrealAgentBridge, seed: int, *, seconds: float, visit_seconds: float, hover: bool = False
 ) -> dict[str, object]:
     """Fly one scenario, filed under its own run ID, and describe how it went.
 
     Hazards are only 8 to 40 m across, so readings of one need the drone directly over it (``hover``).
     Pictures need it at a distance, seeing the hazard from changing directions.
     """
-    observation = bridge.reset(seed=seed, new_run=True)
+    observation = bridge.reset(seed=seed, new_run=True, living=True, horizon_seconds=seconds)
     run_id = observation.scenario_run_id
     if not run_id:
         raise RuntimeError("Unreal did not report a run ID")
     rng = random.Random(seed)
-    sites: list[np.ndarray] = []
+    sites = hazard_sites(observation, rng, skip=_NOT_FORECAST if hover else ())
     order: list[int] = []
     radius, height, leave_at = 12_000.0, 6_000.0, 0.0
     outcome = "complete"
     while observation.episode_seconds < seconds:
-        if not sites:
-            observation = bridge.step(0.0, 0.0, 600.0)
-            if observation.step % 20 == 0:
-                sites = hazard_sites(records, run_id, skip=("Earthquake",) if hover else ())
-                if not sites and observation.episode_seconds > 30.0:
-                    raise RuntimeError(f"No ground truth was written for run {run_id}")
-        else:
-            if observation.episode_seconds >= leave_at:
-                if not order:
-                    order = rng.sample(range(len(sites)), len(sites))
-                target = sites[order.pop()]
-                radius = 0.0 if hover else rng.uniform(8_000.0, 18_000.0)
-                height = rng.uniform(4_000.0, 8_000.0)
-                leave_at = observation.episode_seconds + visit_seconds
-            observation = bridge.step(*orbit_command(observation, target, radius, height))
+        if observation.episode_seconds >= leave_at:
+            if not order:
+                order = rng.sample(range(len(sites)), len(sites))
+            target = sites[order.pop()]
+            radius = 0.0 if hover else rng.uniform(8_000.0, 18_000.0)
+            height = rng.uniform(4_000.0, 8_000.0)
+            leave_at = observation.episode_seconds + visit_seconds
+        observation = bridge.step(*orbit_command(observation, target, radius, height))
         if observation.crashed or not observation.battery_pct:
             outcome = "crashed" if observation.crashed else "battery empty"
             break
@@ -130,6 +125,9 @@ def main() -> None:
         parser.error("--runs, --seconds and --visit-seconds must be positive and --first-seed not negative")
 
     records = args.output.resolve()
+    if any(f'"{_LABELS}"' not in manifest.read_text(encoding="utf-8") for manifest in records.glob("*/manifest.json")):
+        parser.error(f"{records} holds recordings of an older simulation, which cannot be mixed with new ones; "
+                     "record under a new name")
     records.mkdir(parents=True, exist_ok=True)
     index = records / "collected.jsonl"
     done = {json.loads(line)["seed"] for line in index.read_text(encoding="utf-8").splitlines()} if index.exists() else set()
@@ -137,12 +135,8 @@ def main() -> None:
     if not seeds:
         print("Every one of these seeds is already in the dataset; use --first-seed to add more")
         return
-    # Hazards spread over most of the run leave time to record a place both before and after its hazard starts.
-    # The pilot picks sites at random, so its visits say nothing about when that will be.
-    spread = None if args.images else 0.75 * args.seconds
-    with running_simulation(
-        engine=args.engine, records=records, render=args.images, hazard_start_spread=spread
-    ) as simulation:
+    # The pilot picks sites at random, so its visits say nothing about when a hazard will start.
+    with running_simulation(engine=args.engine, records=records, render=args.images) as simulation:
         bridge = UnrealAgentBridge(
             simulation.bridge_directory, port=simulation.port, timeout_seconds=30.0, free_flight=True
         )
@@ -153,7 +147,7 @@ def main() -> None:
                     print(f"Stopping early: only {free_gb:.1f} GB is free on this drive")
                     break
                 started = time.monotonic()
-                result = collect_run(bridge, records, seed, seconds=args.seconds,
+                result = collect_run(bridge, seed, seconds=args.seconds,
                                      visit_seconds=args.visit_seconds, hover=not args.images)
                 with index.open("a", encoding="utf-8") as stream:
                     stream.write(json.dumps(result) + "\n")

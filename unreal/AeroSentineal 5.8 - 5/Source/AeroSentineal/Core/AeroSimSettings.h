@@ -89,6 +89,14 @@ public:
 	UPROPERTY(config, EditAnywhere, BlueprintReadOnly, Category = "Scenario", meta = (ClampMin = "0.0", Units = "s"))
 	float HazardStartSpreadSimSeconds = 150.0f;
 
+	/** Let weather develop by itself and hazards follow from it. Off: a fixed set of hazards in fixed weather. */
+	UPROPERTY(config, EditAnywhere, BlueprintReadOnly, Category = "Scenario")
+	bool bLivingWorld = true;
+
+	/** Simulated seconds that six hours of weather are compressed into. A new stretch follows after that. */
+	UPROPERTY(config, EditAnywhere, BlueprintReadOnly, Category = "Scenario", meta = (ClampMin = "60.0", Units = "s"))
+	float LivingWorldHorizonSimSeconds = 900.0f;
+
 	// ---------------------------------------------------------------- Helpers
 
 	/** Absolute on-disk dataset root: project directory + DatasetRootDirectory. */

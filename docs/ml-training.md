@@ -7,6 +7,7 @@ repository root in PowerShell.
 | Model (module) | Commands | Needs |
 |---|---|---|
 | Flight policy, PPO (C1) | `fly`, then `test` | `rl` packages |
+| Patrol agent, PPO: finds and reports disasters | `patrol`, then `patrol-test` | a trained flight policy for the test |
 | Risk forecast, LSTM and XGBoost (D4) | `data`, then `risk` | `ml` packages |
 | Hazard detector, YOLO (D1) | `data -Images`, then `detect` | `ml` packages |
 
@@ -32,6 +33,41 @@ an interrupted dataset, or with `-FirstSeed 21` to add 20 more. It stops before 
 If Unreal Engine 5.8 is not found, add `-Engine "D:\UE_5.8"`. After changing C++ code, rebuild the project
 before training. Close the Unreal Editor if memory is short: each simulation needs about 2 GB without images.
 
+## The living world
+
+A living world starts from a seed: the same seed always gives the same weather and the same disasters. Weather
+develops by itself (sun, cloud, rain, storms with lightning, fog, snow), wind and time of day change, and the
+ground remembers it: soil soaks, streams rise, vegetation dries out and snow builds up. Disasters follow from that
+state. Long rain leads to floods and landslides, dry fuel or lightning to forest fires, strong wind to storm damage,
+deep snow to avalanches. Earthquakes come unannounced and can damage buildings or start a landslide.
+
+`data`, `patrol` and `patrol-test` use living worlds. Flight training keeps its simpler fixed scenarios.
+
+To look at the disasters, open the level in the editor, press Play and use the console:
+
+- `aero.Look flood` shows one; the others are `fire`, `landslide`, `quake`, `damage`, `storm` and `avalanche`. A
+  number after the name starts it that many seconds in.
+- `aero.Tour` shows them all in turn and saves a picture of each.
+
+## The patrol agent
+
+```powershell
+.\scripts\train.ps1 patrol
+.\scripts\train.ps1 patrol-test
+```
+
+The agent patrols for 15 minutes without being told what will happen or where. Every ten seconds it chooses where to
+fly next and whether to report a disaster, with its type and place. It sees its own sensors, camera sightings and a
+map of what it has seen so far. It gains for correct reports, more for early ones, and loses for false
+reports, for disasters that nobody reported and for crashes. The trained flight policy does the flying.
+
+Training takes place in a fast copy of 4,000 planned worlds, because millions of decisions would take weeks in Unreal.
+There the camera detector is imitated, with misses, wrong types and lookalikes. `patrol-test` then flies the agent in
+the real simulation, through 20 worlds it has not seen, against a fixed search pattern with a fixed reporting rule.
+Its camera sightings are still imitated there, so the result does not show how well it works with the real detector.
+
+Results are in `runs/patrol/`: `main.pt`, `main.metrics.json` (training) and `main.exam.json` (test).
+
 ## Set up
 
 Install the packages from the repository root (Python 3.11+). Leave out `,ml` if you only train the flight policy:
@@ -56,6 +92,20 @@ Flight policy, 300,000 steps with the default settings on a laptop CPU (just und
 scenarios reached the goal with no crash. Random actions reached none and crashed 17 times. This is one run with
 one training seed, in simulation.
 
+Patrol agent, 5,000,000 decisions (about 20 minutes on a laptop CPU), against a fixed search pattern whose reporting
+threshold was tuned for it:
+
+| Unseen worlds | Pilot | Disasters found | Reports that were right | False reports per patrol | Crashes |
+|---|---|---|---|---|---|
+| 40, flown in Unreal | Agent | 33 % | 83 % | 0.17 | 0 |
+| 40, flown in Unreal | Fixed pattern | 25 % | 83 % | 0.12 | 0 |
+| 1,000, fast copy | Agent | 38 % | 79 % | 0.21 | not modelled |
+| 1,000, fast copy | Fixed pattern | 28 % | 72 % | 0.23 | not modelled |
+
+The lead is clear over 1,000 worlds; 40 are too few to prove it in Unreal. The agent still misses about two thirds of the
+disasters: one drone sees little of the area in 15 minutes. It is one run with one training seed, and the camera
+sightings were imitated.
+
 Risk LSTM, 12 recorded scenarios (1,605 windows, 248 of them held out): it trains and saves, but it is far from
 reliable. At 0.5, precision/recall was 0.54/0.38 for flood, 0.88/1.00 for fire, 0.36/1.00 for landslide and
 0.16/1.00 for structural damage, the last on only 5 examples. Record more scenarios before judging it.
@@ -63,15 +113,22 @@ reliable. At 0.5, precision/recall was 0.54/0.38 for flood, 0.88/1.00 for fire, 
 XGBoost on the same windows and split did worse: 0.56/0.13 for flood, 0/0 for fire, 0.43/0.13 for landslide and
 0.25/0.20 for structural damage.
 
-@@DET@@
+YOLO detector, 6 recorded scenarios (600 training and 120 held-out frames, 15 epochs, 47 minutes on a laptop CPU):
+mAP50 0.18 overall; fire 0.36, earthquake 0.31, structural damage 0.16, landslide 0.07, flood 0.03. It was still
+improving when it stopped. Record more scenarios and train for longer before using it. The app has no earthquake
+hazard, so it ignores that class. Training starts from the local synthetic model and sends no usage statistics.
 
-- **Risk data.** The drone hovers over one hazard site at a time, and hazards start at any time in the first
-  three quarters of a 30-minute scenario. Both are chosen without regard to each other.
+- **The risk and detector results above are from before the living world.** Their recordings show the old visuals
+  and hazards at random times. Record new scenarios under a new name
+  (`data -Name living`, then `risk -Name living`) and train both again before using them.
+- **Risk data.** The drone visits the sites of coming disasters and some quiet places, one at a time. Earthquakes,
+  storm damage and avalanches are left out, because the risk model does not forecast them.
 - **Detector data.** A box surrounds the parts of a hazard the camera can see, found by comparing its meshes with
   the scene depth. Hidden hazards stay in the JSON record, marked `occluded`, but are not labels. Labels are
-  version `aero.labels/3`; the dataset builder refuses to mix them with older recordings.
-- **Hazards are drawn as plain coloured shapes** (a disc of water, a sphere and column for fire). A detector can
-  learn those, but it will not recognise real floods or fires. There is no smoke class.
+  version `aero.labels/4`; the dataset builder refuses to mix them with older recordings.
+- **Hazards are animated but not photographic**: flowing muddy water, a fire front with smoke and burnt ground,
+  sliding rock, cracks, collapsing walls, fallen trees and powder snow. A detector trained on them will not recognise
+  real disasters reliably. There is no smoke class.
 
 # The risk model in detail
 
@@ -243,9 +300,9 @@ Add `--model xgboost` to train gradient-boosted trees instead, one classifier pe
 labels and held-out scenarios. They see each reading's last value, mean, range and change over the window.
 Compare the two `.metrics.json` reports before choosing one; `risk_xgboost.load_xgboost_predictor` loads the result.
 
-Hazards in the simulation start at a random time, not because of the rain or soil moisture before them.
-A model trained on it can learn where hazards happen and what their first signs look like, but not what
-causes them. For slow build-up over weeks, use the synthetic history further down.
+Hazards in newly recorded scenarios follow from simulated weather and ground state, by simple rules rather than
+measured statistics, so a model can learn causes within one scenario. For slow build-up over weeks, use the
+synthetic history further down.
 
 The loader combines sensor records at each simulation instant and uses measured rainfall,
 soil-moisture, water-depth, weather, gas, thermal, and location features. It uses future local

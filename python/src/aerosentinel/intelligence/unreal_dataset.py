@@ -34,8 +34,8 @@ _DISASTER_TO_HAZARD = {
     "Landslide": "landslide",
     "StructuralDamage": "structural_crack",
 }
-# Unreal also simulates earthquakes. They are valid records, but no risk model forecasts them.
-_KNOWN_DISASTERS = {"None", "Earthquake", *_DISASTER_TO_HAZARD}
+# Unreal also simulates these. They are valid records, but no risk model forecasts them.
+_KNOWN_DISASTERS = {"None", "Earthquake", "StormDamage", "Avalanche", *_DISASTER_TO_HAZARD}
 
 
 class UnrealDatasetError(ValueError):

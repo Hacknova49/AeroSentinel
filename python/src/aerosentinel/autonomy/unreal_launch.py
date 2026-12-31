@@ -58,8 +58,7 @@ def _free_port() -> int:
 
 
 def simulation_command(
-    editor: Path, bridge_directory: Path, port: int, log: Path, *, records: Path | None, render: bool,
-    hazard_start_spread: float | None = None
+    editor: Path, bridge_directory: Path, port: int, log: Path, *, records: Path | None, render: bool
 ) -> list[str]:
     commands = ["t.MaxFPS 0", "t.IdleWhenNotForeground 0", f"aero.CameraFrames {int(render)}"]
     if render:
@@ -73,7 +72,6 @@ def simulation_command(
         f"-AeroBridgeDir={bridge_directory}", f"-AeroBridgePort={port}", f"-abslog={log}",
         f"-ExecCmds={','.join(commands)}",
         *([f"{settings}:DatasetRootDirectory={records.as_posix()}"] if records else ["-AeroNoRecords"]),
-        *([f"{settings}:HazardStartSpreadSimSeconds={hazard_start_spread}"] if hazard_start_spread is not None else []),
     ]
 
 
@@ -109,8 +107,7 @@ def _stop_with_this_process(process: subprocess.Popen[bytes]) -> object:
 
 @contextmanager
 def running_simulation(
-    *, engine: Path | None = None, records: Path | None = None, render: bool = False, startup_seconds: float = 300.0,
-    hazard_start_spread: float | None = None
+    *, engine: Path | None = None, records: Path | None = None, render: bool = False, startup_seconds: float = 300.0
 ) -> Iterator[Simulation]:
     """Run one simulation that nothing else shares, and stop that process, and only that one, on exit."""
     editor = find_editor(engine)
@@ -118,8 +115,7 @@ def running_simulation(
         bridge = Path(directory)
         log = PROJECT.parent / "Saved" / "Logs" / f"Training-{bridge.name}.log"
         port = _free_port()
-        command = simulation_command(editor, bridge, port, log, records=records, render=render,
-                                     hazard_start_spread=hazard_start_spread)
+        command = simulation_command(editor, bridge, port, log, records=records, render=render)
         print(f"Starting the Unreal simulation (log: {log})", flush=True)
         # Its own process group: Ctrl+C stops the trainer first, which then closes the simulation in order.
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0

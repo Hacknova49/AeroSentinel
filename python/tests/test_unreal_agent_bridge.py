@@ -4,6 +4,7 @@ import threading
 import time
 
 import pytest
+from aerosentinel.autonomy import unreal_bridge
 from aerosentinel.autonomy.unreal_bridge import UnrealAgentBridge
 
 
@@ -43,6 +44,26 @@ def _run_fake_unreal(bridge_directory, stopped):
                 continue
             last_action = signature
         time.sleep(0.005)
+
+
+def test_a_living_world_is_requested_and_its_state_is_passed_on(tmp_path, monkeypatch):
+    bridge, sent = UnrealAgentBridge(tmp_path), {}
+
+    def answer(action, _expires=None):
+        sent.update(action)
+        return unreal_bridge._parse_observation({
+            "session": action["session"], "step": 0, "state": 0, "episode_seconds": 0.0, "goal_radius_cm": 500.0,
+            "pos": [0.0] * 3, "vel": [0.0] * 3, "yaw": 0.0, "step_duration_seconds": 0.1, "obs": [0.0] * 21, "reward": 0.0,
+            "terminated": False, "truncated": False, "sensors": {"pm25": 9.0}, "hazards": [], "plans": [], "survey": [],
+        })
+
+    monkeypatch.setattr(bridge, "_exchange", answer)
+    observation = bridge.reset(seed=3, living=True, horizon_seconds=900.0, plan_seeds=(1, 20))
+    assert (sent["living"], sent["horizon_seconds"], sent["plan_seeds"]) == (True, 900.0, [1, 20])
+    assert observation.world == {"sensors": {"pm25": 9.0}, "hazards": []} and observation.plans == {"plans": [], "survey": []}
+    sent.clear()
+    bridge.reset(seed=3)
+    assert "living" not in sent  # flight training keeps its fixed worlds
 
 
 def test_unreal_bridge_exchanges_session_scoped_actions_and_observations(tmp_path):

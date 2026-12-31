@@ -2,6 +2,7 @@
 
 #include "RL/AeroAgentBridgeSubsystem.h"
 
+#include "Core/AeroDatasetManifest.h"
 #include "Core/AeroLog.h"
 #include "Core/AeroGeoSubsystem.h"
 #include "Core/AeroSimSettings.h"
@@ -25,7 +26,14 @@
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "Sensors/AeroGasSensorComponent.h"
+#include "Sensors/AeroRainfallSensorComponent.h"
+#include "Sensors/AeroSeismicSensorComponent.h"
 #include "Sensors/AeroSensorComponent.h"
+#include "Sensors/AeroSoilMoistureSensorComponent.h"
+#include "Sensors/AeroWaterLevelSensorComponent.h"
+#include "Sensors/AeroWeatherSensorComponent.h"
+#include "World/AeroLivingWorldSubsystem.h"
 #include "Sensors/AeroWaterLevelSensorComponent.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
@@ -647,7 +655,20 @@ void UAeroAgentBridgeSubsystem::PollBridge()
 			bool bNewRun = false;
 			auto* Disasters = GetWorld()->GetSubsystem<UAeroDisasterSubsystem>();
 			if (Action->TryGetBoolField(TEXT("new_run"), bNewRun) && bNewRun && Disasters) Disasters->BeginNewRun();
+			// Flight training asks for nothing and keeps its fixed layout and random steady wind.
+			bool bLiving = false;
+			Action->TryGetBoolField(TEXT("living"), bLiving);
+			bReportWorld = bLiving;
+			double Horizon = 0.0;
+			Action->TryGetNumberField(TEXT("horizon_seconds"), Horizon);
+			if (Disasters) Disasters->SetLivingWorld(bLiving);
+			if (auto* Living = GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>()) Living->SetHorizon(Horizon > 0.0 ? FMath::Clamp(Horizon, 60.0, 7200.0) : 0.0);
 			Drone->ResetEpisodeWithScenarioSeed(ScenarioSeed);
+			const TArray<TSharedPtr<FJsonValue>>* Range = nullptr;
+			if (Action->TryGetArrayField(TEXT("plan_seeds"), Range) && Range->Num() == 2)
+			{
+				PlanSeeds = FIntPoint(static_cast<int32>((*Range)[0]->AsNumber()), FMath::Clamp(static_cast<int32>((*Range)[1]->AsNumber()), 0, 200));
+			}
 		}
 		Drone->SetExternalControlActive(true);
 		Drone->ClearFlightCommand();
@@ -804,6 +825,95 @@ void UAeroAgentBridgeSubsystem::ReleaseClock()
 	}
 }
 
+namespace
+{
+	TArray<TSharedPtr<FJsonValue>> Numbers(std::initializer_list<double> Values)
+	{
+		TArray<TSharedPtr<FJsonValue>> Out;
+		for (const double Value : Values) Out.Add(MakeShared<FJsonValueNumber>(FMath::IsFinite(Value) ? FMath::RoundToDouble(Value * 1000.0) / 1000.0 : 0.0));
+		return Out;
+	}
+
+	TSharedRef<FJsonValueArray> Row(std::initializer_list<double> Values) { return MakeShared<FJsonValueArray>(Numbers(Values)); }
+
+	TArray<TSharedPtr<FJsonValue>> WeatherAndGround(const FAeroWeatherState& W, const FAeroGroundState& G)
+	{
+		return Numbers({ W.PrecipitationMmPerHour, W.WindSpeedMps, W.AirTemperatureC, W.VisibilityMeters, W.CloudCoverage, G.Soil, G.Fuel, G.Snow, G.River });
+	}
+
+	/** What an agent that patrols the living world needs: its instruments, and the truth to score its reports with. */
+	void WriteWorld(UWorld& World, AAeroDronePawn& Drone, FJsonObject& Root)
+	{
+		const auto Sensors = MakeShared<FJsonObject>();
+		const auto Read = [&Sensors](const TCHAR* Name, float Value) { if (FMath::IsFinite(Value)) Sensors->SetNumberField(Name, Value); };
+		if (const auto* S = Drone.FindComponentByClass<UAeroGasSensorComponent>()) Read(TEXT("pm25"), S->GetLastMeasuredPm25UgPerM3());
+		if (const auto* S = Drone.FindComponentByClass<UAeroRainfallSensorComponent>()) Read(TEXT("rain_mm_h"), S->GetLastMeasuredMmPerHour());
+		if (const auto* S = Drone.FindComponentByClass<UAeroSeismicSensorComponent>()) Read(TEXT("seismic"), S->GetLastMeasuredIntensity());
+		if (const auto* S = Drone.FindComponentByClass<UAeroSoilMoistureSensorComponent>()) Read(TEXT("soil"), S->GetLastMeasuredMoistureFraction());
+		if (const auto* S = Drone.FindComponentByClass<UAeroWaterLevelSensorComponent>()) Read(TEXT("water_cm"), S->GetLastMeasuredDepthCm());
+		if (const auto* S = Drone.FindComponentByClass<UAeroWeatherSensorComponent>()) Read(TEXT("temperature_c"), S->GetLastMeasuredTemperatureC());
+		Root.SetObjectField(TEXT("sensors"), Sensors);
+
+		const auto* Living = World.GetSubsystem<UAeroLivingWorldSubsystem>();
+		if (!Living || !Living->IsRunning()) return;
+		const double Now = Living->GetPlanTime();
+		Root.SetNumberField(TEXT("world_seconds"), Now);
+		Root.SetNumberField(TEXT("hour"), Living->GetPlan().HourAt(Now));
+		Root.SetArrayField(TEXT("weather"), WeatherAndGround(Living->GetPlan().WeatherAt(Now), Living->GetGroundState()));
+		auto* Disasters = World.GetSubsystem<UAeroDisasterSubsystem>();
+		TArray<FAeroDisasterInstance> Instances;
+		if (Disasters) Disasters->GetInstances(Instances);
+		TArray<TSharedPtr<FJsonValue>> Hazards;
+		for (const FAeroDisasterInstance& Instance : Instances)
+		{
+			const auto Entry = MakeShared<FJsonObject>();
+			Entry->SetStringField(TEXT("id"), Instance.InstanceId);
+			Entry->SetStringField(TEXT("type"), AeroDisasterNames::TypeToName(Instance.DisasterType));
+			Entry->SetStringField(TEXT("cause"), Disasters->GetCause(Instance.InstanceId));
+			Entry->SetArrayField(TEXT("at"), Numbers({ Instance.Origin.X, Instance.Origin.Y, Instance.Origin.Z }));
+			Entry->SetNumberField(TEXT("elapsed"), Instance.ElapsedSimSeconds);
+			Entry->SetNumberField(TEXT("severity"), Instance.Severity);
+			Entry->SetNumberField(TEXT("radius_cm"), Instance.AffectedRadiusCm);
+			Hazards.Add(MakeShared<FJsonValueObject>(Entry));
+		}
+		Root.SetArrayField(TEXT("hazards"), Hazards);
+	}
+
+	/** The terrain survey and the plans of many worlds, for training away from the simulator. */
+	void WritePlans(UWorld& World, const FIntPoint& Seeds, FJsonObject& Root)
+	{
+		auto* Living = World.GetSubsystem<UAeroLivingWorldSubsystem>();
+		if (!Living) return;
+		const FAeroTerrainSurvey& Survey = Living->GetSurvey();
+		TArray<TSharedPtr<FJsonValue>> Cells, Plans;
+		for (const FAeroTerrainCell& Cell : Survey.Cells)
+		{
+			Cells.Add(Row({ Cell.Ground.Z, Cell.Slope, Cell.HollowM, static_cast<double>(Cell.Trees), Cell.bBuilt ? 1.0 : 0.0, Cell.bValid ? 1.0 : 0.0 }));
+		}
+		for (int32 Seed = Seeds.X; Seed < Seeds.X + Seeds.Y; ++Seed)
+		{
+			const FAeroWorldPlan Plan = FAeroWorldPlan::Make(Seed, Living->GetHorizon(), Survey);
+			TArray<TSharedPtr<FJsonValue>> Timeline, Hazards;
+			for (double Time = 0.0; Time < Plan.Horizon; Time += 10.0) Timeline.Add(MakeShared<FJsonValueArray>(WeatherAndGround(Plan.WeatherAt(Time), Plan.GroundAt(Time))));
+			for (const FAeroPlannedHazard& Hazard : Plan.Hazards)
+			{
+				Hazards.Add(Row({ static_cast<double>(AeroDataset::GetLabelClassIndex(Hazard.Type)), Hazard.Origin.X, Hazard.Origin.Y, Hazard.Origin.Z, Hazard.Time, Hazard.Severity }));
+			}
+			const auto Entry = MakeShared<FJsonObject>();
+			Entry->SetNumberField(TEXT("seed"), Seed);
+			Entry->SetNumberField(TEXT("start_hour"), Plan.StartHour);
+			Entry->SetNumberField(TEXT("wind_heading"), Plan.WindHeading);
+			Entry->SetArrayField(TEXT("timeline"), Timeline);
+			Entry->SetArrayField(TEXT("hazards"), Hazards);
+			Plans.Add(MakeShared<FJsonValueObject>(Entry));
+		}
+		Root.SetArrayField(TEXT("survey"), Cells);
+		Root.SetNumberField(TEXT("survey_spacing_cm"), Survey.SpacingCm);
+		Root.SetNumberField(TEXT("horizon_seconds"), Living->GetHorizon());
+		Root.SetArrayField(TEXT("plans"), Plans);
+	}
+}
+
 void UAeroAgentBridgeSubsystem::WriteObservation(int32 Step, const FString& Error)
 {
 	AAeroDronePawn* Drone = CachedDrone.Get();
@@ -899,6 +1009,13 @@ void UAeroAgentBridgeSubsystem::WriteObservation(int32 Step, const FString& Erro
 	Root->SetBoolField(TEXT("truncated"), bTruncated);
 	Root->SetBoolField(TEXT("done"),
 		bTerminated || bTruncated);
+
+	if (bReportWorld && ManagedRunId.IsEmpty()) WriteWorld(*GetWorld(), *Drone, *Root);
+	if (PlanSeeds.Y > 0)
+	{
+		WritePlans(*GetWorld(), PlanSeeds, *Root);
+		PlanSeeds = FIntPoint::ZeroValue;
+	}
 
 	FString Serialized;
 	const auto Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Serialized);

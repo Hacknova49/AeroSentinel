@@ -1,7 +1,10 @@
 // Copyright AeroSentinel. All Rights Reserved.
 #include "Sensors/AeroRgbCameraComponent.h"
 
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
+#include "Disaster/AeroHazardVisuals.h"
+#include "ProceduralMeshComponent.h"
 #include "Core/AeroLog.h"
 #include "Dom/JsonObject.h"
 #include "Drone/AeroDronePawn.h"
@@ -20,6 +23,8 @@
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Engine/World.h"
+#include "Kismet/GameplayStatics.h"
+#include "World/AeroWeatherDirector.h"
 #include "Algo/BinarySearch.h"
 #include "Core/AeroDatasetManifest.h"
 #include "Disaster/AeroDisasterActor.h"
@@ -96,9 +101,46 @@ namespace
 	/** World points spread evenly over the surface of everything a hazard draws. */
 	void SampleHazardSurface(const AAeroDisasterActor& Hazard, int32 PointsPerMesh, TArray<FVector>& OutPoints)
 	{
+		FRandomStream Pick(1); // the same points every frame, so a still scene keeps a still box
+		TInlineComponentArray<UProceduralMeshComponent*> Surfaces(&Hazard);
+		for (UProceduralMeshComponent* Surface : Surfaces)
+		{
+			int32 Triangles = 0;
+			for (int32 Section = 0; Section < Surface->GetNumSections(); ++Section) Triangles += Surface->GetProcMeshSection(Section)->ProcIndexBuffer.Num() / 3;
+			for (int32 Section = 0; Section < Surface->GetNumSections(); ++Section)
+			{
+				const FProcMeshSection& Mesh = *Surface->GetProcMeshSection(Section);
+				const int32 Count = Mesh.ProcIndexBuffer.Num() / 3;
+				for (int32 Point = 0; Point < FMath::DivideAndRoundUp(PointsPerMesh * Count, FMath::Max(Triangles, 1)); ++Point)
+				{
+					if (Count == 0) break;
+					const int32 First = Pick.RandHelper(Count) * 3;
+					FVector Sum = FVector::ZeroVector;
+					for (int32 Corner = 0; Corner < 3; ++Corner) Sum += Mesh.ProcVertexBuffer[Mesh.ProcIndexBuffer[First + Corner]].Position;
+					OutPoints.Add(Surface->GetComponentTransform().TransformPosition(Sum / 3.0));
+				}
+			}
+		}
 		TInlineComponentArray<UStaticMeshComponent*> Meshes(&Hazard);
 		for (const UStaticMeshComponent* Component : Meshes)
 		{
+			if (const auto* Pieces = Cast<UInstancedStaticMeshComponent>(Component))
+			{
+				// Loose pieces: points on the outside of each one. Smoke and dust around a hazard are not the hazard.
+				if (Pieces->ComponentHasTag(AeroHazard::UnlabelledTag) || !Pieces->GetStaticMesh() || Pieces->GetInstanceCount() == 0) continue;
+				const FBox Box = Pieces->GetStaticMesh()->GetBoundingBox();
+				const bool bCube = Pieces->GetStaticMesh()->GetName() == TEXT("Cube");
+				for (int32 Point = 0; Point < PointsPerMesh; ++Point)
+				{
+					FTransform Piece;
+					Pieces->GetInstanceTransform(Point % Pieces->GetInstanceCount(), Piece, true);
+					if (Piece.GetScale3D().GetAbsMax() < 0.05) continue;
+					FVector Side = Pick.GetUnitVector();
+					if (bCube) Side /= Side.GetAbsMax();
+					OutPoints.Add(Piece.TransformPosition(Box.GetCenter() + Side * Box.GetExtent()));
+				}
+				continue;
+			}
 			const UStaticMesh* Mesh = Component->IsVisible() ? Component->GetStaticMesh() : nullptr;
 			const FStaticMeshRenderData* RenderData = Mesh ? Mesh->GetRenderData() : nullptr;
 			if (!RenderData || RenderData->LODResources.IsEmpty()) continue;
@@ -218,6 +260,7 @@ UAeroRgbCameraComponent::UAeroRgbCameraComponent()
 	SceneCapture->SetupAttachment(this);
 	SceneCapture->bCaptureEveryFrame = false;
 	SceneCapture->bCaptureOnMovement = false;
+	SceneCapture->bAlwaysPersistRenderingState = true; // without it the engine ignores the exposure set below
 	SceneCapture->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
 	SceneCapture->FOVAngle = FOVAngle;
 }
@@ -277,6 +320,22 @@ void UAeroRgbCameraComponent::CaptureSample(double SimulationSeconds)
 	}
 	if (bRender && (!bWriteFramesToDisk || bExport))
 	{
+		if (const float Seen = LastBrightness->exchange(-1.0f); Seen >= 0.0f)
+		{
+			// Display values follow light to about the power 1/2.2.
+			// The next picture may show another slope in another light, so one picture counts for little.
+			ExposureCorrection = FMath::Clamp(ExposureCorrection + 0.25f * 2.2f * FMath::Log2(0.40f / FMath::Max(Seen, 0.05f)), -1.2f, 1.2f);
+		}
+		constexpr float ClearNoon = 3.8f;
+		const auto* Weather = Cast<AAeroWeatherDirector>(UGameplayStatics::GetActorOfClass(this, AAeroWeatherDirector::StaticClass()));
+		ExposureStops = ExposureCorrection + (Weather ? FMath::Clamp(FMath::Log2(ClearNoon / FMath::Max(Weather->GetGroundLight(), 0.01f)), -1.0f, 6.0f) : 0.0f);
+		// The engine's own automatic exposure needs a camera that renders every frame, so it is set by hand here.
+		FPostProcessSettings& Lens = SceneCapture->PostProcessSettings;
+		Lens.bOverride_AutoExposureMethod = Lens.bOverride_AutoExposureApplyPhysicalCameraExposure = Lens.bOverride_AutoExposureBias = true;
+		Lens.AutoExposureMethod = AEM_Manual;
+		Lens.AutoExposureApplyPhysicalCameraExposure = false;
+		Lens.AutoExposureBias = ExposureStops;
+		SceneCapture->bCameraCutThisFrame = true; // seconds pass between frames: nothing of the last one may shine through
 		SceneCapture->CaptureScene();
 	}
 
@@ -298,6 +357,7 @@ void UAeroRgbCameraComponent::CaptureSample(double SimulationSeconds)
 		Camera->SetNumberField(TEXT("width"), ResolutionX);
 		Camera->SetNumberField(TEXT("height"), ResolutionY);
 		Camera->SetNumberField(TEXT("fov_deg"), FOVAngle);
+		Camera->SetNumberField(TEXT("exposure_stops"), ExposureStops);
 		// Pinhole intrinsics, so a consumer can project ground truth into the frame without guessing at
 		// this camera's model. FOVAngle is horizontal, which is the convention SceneCaptureComponent2D uses.
 		Camera->SetNumberField(TEXT("fx_px"), (ResolutionX * 0.5) / TanHalfHorizontal);
@@ -344,8 +404,18 @@ void UAeroRgbCameraComponent::CaptureSample(double SimulationSeconds)
 		ConfigureFrame(*Image);
 		PendingImages.Add(Image);
 		ReadCameraPixels(RenderTarget->GameThread_GetRenderTargetResource(),
-			[Queue, Image, Record, Directory, Name, Report, Sensor = SensorName, LabelPath, LabelText, MaskPath, MaskPixels = MoveTemp(MaskPixels), MaskSize](TUniquePtr<FImagePixelData> Pixels) mutable
+			[Queue, Image, Seen = LastBrightness, Record, Directory, Name, Report, Sensor = SensorName, LabelPath, LabelText, MaskPath, MaskPixels = MoveTemp(MaskPixels), MaskSize](TUniquePtr<FImagePixelData> Pixels) mutable
 			{
+				if (const auto* Colours = Pixels && Pixels->GetType() == EImagePixelType::Color ? static_cast<const TImagePixelData<FColor>*>(Pixels.Get()) : nullptr)
+				{
+					int64 Sum = 0, Count = 0;
+					for (int64 Index = 0; Index < Colours->Pixels.Num(); Index += 61, ++Count)
+					{
+						const FColor& C = Colours->Pixels[Index];
+						Sum += (C.R + 2 * C.G + C.B) / 4;
+					}
+					Seen->store(Count ? Sum / (255.0f * Count) : -1.0f);
+				}
 				if (Pixels && Pixels->GetType() == EImagePixelType::Color)
 				{
 					Image->PixelData = MoveTemp(Pixels);

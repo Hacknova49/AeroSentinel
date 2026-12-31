@@ -219,7 +219,7 @@ def test_detector_trained_on_unreal_labels_reports_app_hazards():
     import numpy as np
     from aerosentinel.perception.detection import YoloDetector
 
-    names = {0: "Flood", 1: "ForestFire", 2: "Landslide", 3: "StructuralDamage", 4: "Earthquake"}
+    names = {0: "Flood", 1: "ForestFire", 2: "Landslide", 3: "StructuralDamage", 4: "Earthquake", 5: "StormDamage", 6: "Avalanche"}
     boxes = [SimpleNamespace(cls=index, conf=0.9, xywhn=np.array([[0.5, 0.5, 0.2, 0.2]])) for index in names]
     detector = object.__new__(YoloDetector)
     detector.model = SimpleNamespace(predict=lambda *_a, **_k: [SimpleNamespace(names=names, boxes=boxes)])

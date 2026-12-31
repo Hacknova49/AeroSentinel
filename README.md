@@ -183,6 +183,7 @@ The automated CI checks Python and dashboard code. Unreal Engine builds and inte
 ```
 
 This starts its own headless simulation of `L_Gangtok`, trains a flight policy and tests it on unseen scenarios.
+`patrol` trains an agent that finds and reports disasters in a changing world, and `patrol-test` examines it.
 `data`, `risk` and `detect` do the same for the risk forecast and the hazard detector. See
 [docs/ml-training.md](docs/ml-training.md) for setup, options, measured results and limits.
 

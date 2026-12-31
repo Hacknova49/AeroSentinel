@@ -45,6 +45,10 @@ class UnrealAgentObservation:
     owns_drone: bool = False
     crashed: bool = False
     capture_counts: dict[str, int] = field(default_factory=dict)
+    world: dict[str, Any] = field(default_factory=dict)
+    """In a living world: ``sensors``, ``weather``, ``world_seconds``, ``hour`` and the true ``hazards``."""
+    plans: dict[str, Any] = field(default_factory=dict)
+    """The terrain ``survey`` and world ``plans``, when the reset asked for them."""
 
     @property
     def done(self) -> bool:
@@ -108,9 +112,14 @@ class UnrealAgentBridge:
     def reset(
         self, *, seed: int | None = None, scenario: ScenarioDefinition | None = None, run_id: str | None = None,
         instance: str | None = None, command_id: str | None = None, initial_battery_pct: float = 100,
-        expires_at: datetime | None = None, new_run: bool = False,
+        expires_at: datetime | None = None, new_run: bool = False, living: bool = False,
+        horizon_seconds: float | None = None, plan_seeds: tuple[int, int] | None = None,
     ) -> UnrealAgentObservation:
-        """Start an episode. ``new_run`` files its records under a run ID of their own."""
+        """Start an episode. ``new_run`` files its records under a run ID of their own.
+
+        ``living`` starts a world whose weather evolves and sets off hazards, over ``horizon_seconds``.
+        ``plan_seeds`` (first seed, count up to 200) also returns what would happen in those worlds.
+        """
         if scenario is not None:
             if seed is not None or run_id is None:
                 raise ValueError("A configured reset requires a run ID and uses the scenario seed")
@@ -131,6 +140,12 @@ class UnrealAgentBridge:
             action["scenario_seed"] = seed
         if new_run:
             action["new_run"] = True
+        if living:
+            action["living"] = True
+        if horizon_seconds is not None:
+            action["horizon_seconds"] = horizon_seconds
+        if plan_seeds is not None:
+            action["plan_seeds"] = list(plan_seeds)
         if scenario is not None:
             action.update(scenario=scenario.model_dump(mode="json"), run_id=run_id)
         if instance:
@@ -398,6 +413,8 @@ def _parse_observation(payload: dict[str, Any]) -> UnrealAgentObservation:
         owns_drone=payload.get("owns_drone") is True,
         crashed=payload.get("crashed") is True,
         capture_counts=TypeAdapter(dict[str, int]).validate_python(payload.get("capture_counts", {}), strict=True),
+        world={key: payload[key] for key in ("sensors", "world_seconds", "hour", "weather", "hazards") if key in payload},
+        plans={key: payload[key] for key in ("survey", "survey_spacing_cm", "horizon_seconds", "plans") if key in payload},
         unsupported_parameters=tuple(
             item for item in payload.get("unsupported_parameters", []) if isinstance(item, str)
         ) if isinstance(payload.get("unsupported_parameters"), list) else (),

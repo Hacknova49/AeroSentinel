@@ -73,7 +73,8 @@ class YoloDetector:
     """
     CLASS_TO_HAZARD = {"flood": HazardType.FLOOD, "fire": HazardType.FIRE, "smoke": HazardType.SMOKE,
                        "landslide": HazardType.LANDSLIDE, "crack": HazardType.STRUCTURAL_CRACK,
-                       # The names Unreal's label files use. Its Earthquake class has no image hazard here.
+                       # The names Unreal's label files use. Its Earthquake, StormDamage and Avalanche
+                       # classes have no image hazard here.
                        "Flood": HazardType.FLOOD, "ForestFire": HazardType.FIRE,
                        "Landslide": HazardType.LANDSLIDE, "StructuralDamage": HazardType.STRUCTURAL_CRACK}
 
